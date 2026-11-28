@@ -1,8 +1,21 @@
-import { Link } from 'react-router-dom'
-import { ConnectButton } from '@rainbow-me/rainbowkit'
+import { useEffect, useId, type ReactNode } from 'react'
+import { Link, useLocation } from 'react-router-dom'
+import { HeaderConnectButton } from './WalletConnect'
 // Reuses the landing page's reveal-animation keyframes (.landing-fade-up) so
 // the two pages feel like one continuous product, not two different UIs.
 import './LandingPage.css'
+import {
+  AlertIcon,
+  CheckIcon,
+  ClockIcon,
+  EyeIcon,
+  LargeWithdrawalIcon,
+  LockIcon,
+  ShieldCheckIcon,
+  ShieldIcon,
+  SwapIcon,
+  WalletIcon,
+} from './ui'
 
 // Same real credentials as the landing page hero — kept as a separate copy
 // here (rather than importing LandingPage's, which has since been trimmed
@@ -10,25 +23,6 @@ import './LandingPage.css'
 const CREDENTIALS = [
   { icon: '🏆', title: '1st Place Winner', subtitle: 'Monad Hackathon São Paulo 2026' },
   { icon: '🔵', title: 'ETHGlobal ETHOnline 2026', subtitle: 'Continuity Track' },
-] as const
-
-const PROBLEMS = [
-  { title: 'Wallet compromise', body: 'Funds drained in seconds.' },
-  { title: 'Human error', body: 'Irreversible transactions.' },
-  { title: 'Slow-drain attacks', body: 'Repeated withdrawals designed to evade detection.' },
-] as const
-
-const DETECTION_RULES = [
-  { name: 'Large Withdrawal', trigger: 'Exceeds 60% of vault balance.' },
-  { name: 'Probe Detection', trigger: 'Any withdrawal following one under 5% of balance.' },
-  { name: 'Rolling Window', trigger: 'Cumulative withdrawals over 30% within a rolling 72-hour window.' },
-] as const
-
-const RECOVERY_LAYER_ITEMS = [
-  { name: 'Security Queue', body: '12-hour cancellable delay.' },
-  { name: 'Containment Mode', body: 'Freeze all activity for up to 30 days.' },
-  { name: 'Trusted Recovery Address', body: 'Instant reroute to a pre-registered wallet.' },
-  { name: 'Ledger Authorization', body: 'Optional hardware-signed early release.' },
 ] as const
 
 // Small right-pointing chevron used as the connector between pipeline
@@ -50,245 +44,399 @@ function StageConnector() {
   )
 }
 
-// The centerpiece flowchart: a withdrawal request evaluated by the Risk
-// Engine, forking into the instant-execution path or the Security Queue,
-// which itself forks into the three actions available during the window.
-// Built as one real SVG (nodes + connecting arrows), not a styled list.
-function CoreFlowDiagram() {
+// "How Watcher works" walkthrough: five steps left to right, with the
+// Security Queue (amber) and the protected end state (teal) highlighted.
+type StepTone = 'neutral' | 'warn' | 'recovery' | 'guard'
+
+const STEPS: { title: string; body: string; icon: ReactNode; tone: StepTone }[] = [
+  { title: 'Deposit into vault', body: 'Add funds to your Watcher vault.', icon: <LargeWithdrawalIcon />, tone: 'neutral' },
+  { title: 'Watcher observes', body: 'Continuously monitors your wallet behavior on-chain.', icon: <EyeIcon />, tone: 'neutral' },
+  {
+    title: 'Security Queue',
+    body: 'A suspicious withdrawal is flagged and enters a 12-hour review period.',
+    icon: <ClockIcon />,
+    tone: 'warn',
+  },
+  {
+    title: 'You take action',
+    body: 'Cancel the withdrawal or activate Containment Mode if needed.',
+    icon: <ShieldIcon />,
+    tone: 'recovery',
+  },
+  { title: 'Funds stay protected', body: 'Your assets remain in your vault, under your control.', icon: <ShieldCheckIcon />, tone: 'guard' },
+]
+
+const FEATURES: { title: string; body: string; icon: ReactNode; tile: string }[] = [
+  {
+    title: 'Behavioral monitoring',
+    body: 'Detects risky patterns like large, probe, or rapid withdrawals.',
+    icon: <ShieldIcon />,
+    tile: 'bg-teal-400/10 text-teal-light',
+  },
+  {
+    title: 'Reaction window',
+    body: 'A 12-hour Security Queue gives you time to review and respond.',
+    icon: <ClockIcon />,
+    tile: 'bg-amber-400/10 text-amber-400',
+  },
+  {
+    title: 'Recovery & containment',
+    body: 'Cancel, contain, or route funds to a trusted recovery address.',
+    icon: <SwapIcon />,
+    tile: 'bg-violet-400/10 text-violet-400',
+  },
+]
+
+const STEP_STYLES: Record<StepTone, { card: string; tile: string; badge: string }> = {
+  neutral: {
+    card: 'border-cloud/15 bg-cloud/[0.04]',
+    tile: 'bg-cloud/10 text-cloud/90',
+    badge: 'bg-cloud/10 text-cloud/80',
+  },
+  warn: {
+    card: 'border-amber-500/70 bg-amber-500/[0.08] shadow-[0_0_40px_-12px_rgba(245,158,11,0.45)]',
+    tile: 'bg-amber-500/20 text-amber-400',
+    badge: 'bg-amber-500/20 text-amber-400',
+  },
+  recovery: {
+    card: 'border-cloud/15 bg-cloud/[0.04]',
+    tile: 'bg-blue-500/15 text-blue-400',
+    badge: 'bg-cloud/10 text-cloud/80',
+  },
+  guard: {
+    card: 'border-teal-400/50 bg-teal-400/[0.07] shadow-[0_0_40px_-12px_rgba(45,212,191,0.4)]',
+    tile: 'bg-teal-400/15 text-teal-light',
+    badge: 'bg-teal-400/15 text-teal-light',
+  },
+}
+
+function HowItWorks() {
   return (
-    <svg viewBox="0 0 900 530" className="w-full" role="img" aria-label="Watcher decision flow, described in the surrounding text">
-      <defs>
-        <marker id="arrow-neutral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="rgba(248,250,252,0.35)" />
-        </marker>
-        <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="rgba(245,158,11,0.55)" />
-        </marker>
-      </defs>
+    <section className="landing-fade-up mx-auto max-w-6xl px-6 pb-16 pt-20 text-center">
+      <p className="font-inter text-sm font-semibold uppercase tracking-[0.25em] text-teal-light">How Watcher works</p>
+      <h1 className="mt-4 text-balance font-inter text-3xl font-bold tracking-tight text-cloud sm:text-5xl">
+        One more chance for your assets.
+      </h1>
+      <p className="mx-auto mt-5 max-w-2xl text-balance font-inter text-base text-cloud/70 sm:text-lg">
+        Watcher monitors your wallet behavior on-chain, detects suspicious withdrawals, and gives you time to stop
+        them before funds leave your vault.
+      </p>
 
-      {/* Withdrawal requested -> Risk Engine */}
-      <line x1={450} y1={80} x2={450} y2={120} stroke="rgba(248,250,252,0.35)" strokeWidth={2} markerEnd="url(#arrow-neutral)" />
+      <ol className="mt-12 flex flex-col items-stretch text-left lg:flex-row">
+        {STEPS.map((step, i) => {
+          const style = STEP_STYLES[step.tone]
+          return (
+            <li key={step.title} className="flex flex-col lg:flex-1 lg:flex-row">
+              <div className={`flex flex-1 flex-col rounded-2xl border p-4 ${style.card}`}>
+                <span
+                  className={`flex h-11 w-11 items-center justify-center rounded-xl [&>svg]:h-6 [&>svg]:w-6 ${style.tile}`}
+                >
+                  {step.icon}
+                </span>
+                <h3 className="mt-4 font-inter text-lg font-semibold leading-snug text-cloud">{step.title}</h3>
+                <p className="mt-1.5 flex-1 font-inter text-sm leading-normal text-cloud/65">{step.body}</p>
+                <span
+                  className={`mt-4 w-fit rounded-full px-3 py-1 font-inter text-xs font-semibold tabular-nums ${style.badge}`}
+                >
+                  {String(i + 1).padStart(2, '0')}
+                </span>
+              </div>
+              {i < STEPS.length - 1 && <StageConnector />}
+            </li>
+          )
+        })}
+      </ol>
 
-      {/* Risk Engine forks to Normal / Suspicious */}
-      <line x1={450} y1={190} x2={450} y2={210} stroke="rgba(248,250,252,0.35)" strokeWidth={2} />
-      <line x1={220} y1={210} x2={680} y2={210} stroke="rgba(248,250,252,0.35)" strokeWidth={2} />
-      <line x1={220} y1={210} x2={220} y2={250} stroke="rgba(248,250,252,0.35)" strokeWidth={2} markerEnd="url(#arrow-neutral)" />
-      <line x1={680} y1={210} x2={680} y2={250} stroke="rgba(248,250,252,0.35)" strokeWidth={2} markerEnd="url(#arrow-neutral)" />
+      <div className="mt-8 grid grid-cols-1 gap-4 text-left md:grid-cols-3">
+        {FEATURES.map((f) => (
+          <div key={f.title} className="flex gap-4 rounded-2xl border border-cloud/15 bg-cloud/[0.04] p-5">
+            <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl [&>svg]:h-6 [&>svg]:w-6 ${f.tile}`}>
+              {f.icon}
+            </span>
+            <div>
+              <h3 className="font-inter text-base font-semibold text-cloud">{f.title}</h3>
+              <p className="mt-1 font-inter text-sm leading-relaxed text-cloud/65">{f.body}</p>
+            </div>
+          </div>
+        ))}
+      </div>
 
-      {/* Suspicious/Security Queue forks to the three user actions */}
-      <line x1={680} y1={340} x2={680} y2={360} stroke="rgba(245,158,11,0.4)" strokeWidth={2} />
-      <line x1={160} y1={360} x2={740} y2={360} stroke="rgba(245,158,11,0.4)" strokeWidth={2} />
-      <line x1={160} y1={360} x2={160} y2={400} stroke="rgba(245,158,11,0.4)" strokeWidth={2} markerEnd="url(#arrow-amber)" />
-      <line x1={450} y1={360} x2={450} y2={400} stroke="rgba(245,158,11,0.4)" strokeWidth={2} markerEnd="url(#arrow-amber)" />
-      <line x1={740} y1={360} x2={740} y2={400} stroke="rgba(245,158,11,0.4)" strokeWidth={2} markerEnd="url(#arrow-amber)" />
-
-      {/* Withdrawal Requested */}
-      <rect x={300} y={20} width={300} height={60} rx={12} fill="rgba(248,250,252,0.04)" stroke="rgba(248,250,252,0.18)" />
-      <text x={450} y={56} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={20} fill="#f8fafc">
-        Withdrawal Requested
-      </text>
-
-      {/* Risk Engine */}
-      <rect x={300} y={120} width={300} height={70} rx={12} fill="rgba(15,118,110,0.15)" stroke="#0f766e" strokeWidth={1.5} />
-      <text x={450} y={148} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={20} fill="#f8fafc">
-        Risk Engine
-      </text>
-      <text x={450} y={170} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={13} fill="rgba(248,250,252,0.6)">
-        Evaluates the withdrawal
-      </text>
-
-      {/* Normal branch */}
-      <rect x={80} y={250} width={280} height={90} rx={12} fill="rgba(15,118,110,0.15)" stroke="#0f766e" strokeWidth={1.5} />
-      <text x={220} y={288} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={18} fill="#f8fafc">
-        🟢 Normal
-      </text>
-      <text x={220} y={312} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={13} fill="rgba(248,250,252,0.65)">
-        Executes instantly
-      </text>
-
-      {/* Suspicious branch */}
-      <rect x={540} y={250} width={280} height={90} rx={12} fill="rgba(245,158,11,0.12)" stroke="#f59e0b" strokeWidth={1.5} />
-      <text x={680} y={288} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={18} fill="#f8fafc">
-        🟠 Suspicious
-      </text>
-      <text x={680} y={312} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={13} fill="rgba(248,250,252,0.65)">
-        Enters 12-hour Security Queue
-      </text>
-
-      {/* Three actions during the Security Queue window */}
-      <rect x={30} y={400} width={260} height={100} rx={12} fill="rgba(248,250,252,0.04)" stroke="#0f766e" strokeWidth={1.5} />
-      <text x={160} y={438} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={17} fill="#f8fafc">
-        Cancel
-      </text>
-      <text x={160} y={460} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={12.5} fill="rgba(248,250,252,0.6)">
-        <tspan x={160}>Funds return</tspan>
-        <tspan x={160} dy={16}>instantly</tspan>
-      </text>
-
-      <rect x={320} y={400} width={260} height={100} rx={12} fill="rgba(248,250,252,0.04)" stroke="#f59e0b" strokeWidth={1.5} />
-      <text x={450} y={438} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={17} fill="#f8fafc">
-        Containment Mode
-      </text>
-      <text x={450} y={460} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={12.5} fill="rgba(248,250,252,0.6)">
-        <tspan x={450}>Freeze all activity</tspan>
-        <tspan x={450} dy={16}>up to 30 days</tspan>
-      </text>
-
-      <rect x={610} y={400} width={260} height={100} rx={12} fill="rgba(248,250,252,0.04)" stroke="#0f766e" strokeWidth={1.5} />
-      <text x={740} y={438} textAnchor="middle" fontFamily="Manrope, sans-serif" fontWeight={700} fontSize={17} fill="#f8fafc">
-        Recover Funds
-      </text>
-      <text x={740} y={460} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={12.5} fill="rgba(248,250,252,0.6)">
-        <tspan x={740}>Route to Trusted</tspan>
-        <tspan x={740} dy={16}>Recovery Address</tspan>
-      </text>
-    </svg>
+    </section>
   )
 }
 
-// Standalone deep-dive page for the "View Architecture" link on the landing
+/* ---- Vault protection flow: built in HTML so it reflows ---- */
+
+const ARROW_COLORS = { neutral: 'rgba(244,239,234,0.35)', guard: '#2dd4bf', warn: '#f59e0b' } as const
+type ArrowColor = keyof typeof ARROW_COLORS
+
+// Vertical connector ending in an arrowhead, positioned at `left` (percent).
+function Drop({ left, color = 'neutral', className = 'h-6' }: { left: string; color?: ArrowColor; className?: string }) {
+  const c = ARROW_COLORS[color]
+  return (
+    <div className={`relative ${className}`} aria-hidden="true">
+      <span className="absolute bottom-1.5 top-0 w-0.5 -translate-x-1/2" style={{ left, background: c }} />
+      <svg viewBox="0 0 10 6" className="absolute bottom-0 h-1.5 w-2.5 -translate-x-1/2" style={{ left }}>
+        <path d="M0 0h10L5 6z" fill={c} />
+      </svg>
+    </div>
+  )
+}
+
+// One stem from the centre (or `from`) splitting into two drops at 25% / 75%.
+function Fork({ from = '50%', colors }: { from?: string; colors: [ArrowColor, ArrowColor] }) {
+  const line = ARROW_COLORS.neutral
+  return (
+    <div className="relative h-10" aria-hidden="true">
+      <span className="absolute top-0 h-4 w-0.5 -translate-x-1/2" style={{ left: from, background: line }} />
+      <span className="absolute left-1/4 right-1/4 top-4 h-0.5" style={{ background: line }} />
+      <div className="absolute inset-x-0 bottom-0 top-4">
+        <Drop left="25%" color={colors[0]} className="h-full" />
+      </div>
+      <div className="absolute inset-x-0 bottom-0 top-4">
+        <Drop left="75%" color={colors[1]} className="h-full" />
+      </div>
+    </div>
+  )
+}
+
+// Each node's border brightens on hover/focus to show it's interactive.
+const NODE =
+  'rounded-xl border px-4 py-3 font-inter transition-[filter,box-shadow] duration-150 group-hover:brightness-125 group-focus-visible:ring-2 group-focus-visible:ring-cloud/40'
+
+type StepInfo = { title: string; body: string; icon: ReactNode; tint: string }
+
+const INFO = {
+  request: {
+    title: 'Withdrawal requested',
+    body: 'You ask to take funds out of your vault. Every withdrawal is checked before anything moves.',
+    icon: <WalletIcon />,
+    tint: 'border-cloud/40 bg-cloud/10 text-cloud',
+  },
+  engine: {
+    title: 'Checked against your rules',
+    body: 'Watcher compares the withdrawal with your protection rules: large withdrawals, probes, and too much leaving within 72 hours.',
+    icon: <EyeIcon />,
+    tint: 'border-teal-400/60 bg-teal-400/15 text-teal-light',
+  },
+  normal: {
+    title: 'Normal activity',
+    body: 'If no rule is triggered, the withdrawal goes through right away, with no delay.',
+    icon: <CheckIcon />,
+    tint: 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400',
+  },
+  suspicious: {
+    title: 'Detected',
+    body: 'The withdrawal matches a suspicious pattern: a large, probe, or rolling-window withdrawal.',
+    icon: <AlertIcon />,
+    tint: 'border-red-500/60 bg-red-500/15 text-red-400',
+  },
+  queue: {
+    title: 'Queued',
+    body: 'The withdrawal enters the 12-hour Security Queue. Your funds stay in the vault. You see it in your dashboard and can cancel it, or let it go through once the delay ends.',
+    icon: <ClockIcon />,
+    tint: 'border-amber-500/60 bg-amber-500/15 text-amber-400',
+  },
+  containment: {
+    title: 'Containment Mode',
+    body: 'If you think your wallet is compromised, freeze all withdrawals for 1 hour up to 30 days. Any pending withdrawal is cancelled and its funds go back to your vault.',
+    icon: <LockIcon />,
+    tint: 'border-red-500/60 bg-red-500/15 text-red-400',
+  },
+  recovery: {
+    title: 'Trusted recovery',
+    body: 'Send your funds to the backup address you registered in advance. Cancel the pending withdrawal first, then move your funds out of reach.',
+    icon: <SwapIcon />,
+    tint: 'border-blue-500/60 bg-blue-500/15 text-blue-400',
+  },
+} satisfies Record<string, StepInfo>
+
+const POP_ALIGN = {
+  center: 'left-1/2 -translate-x-1/2',
+  start: 'left-0',
+  end: 'right-0',
+} as const
+
+// A flow node that reveals its explanation in a popover on hover, tap, or
+// keyboard focus. Pure CSS (group-hover / group-focus), so no state.
+function FlowStep({
+  info,
+  place = 'below',
+  align = 'center',
+  className = '',
+  children,
+}: {
+  info: StepInfo
+  place?: 'below' | 'above'
+  align?: keyof typeof POP_ALIGN
+  className?: string
+  children: ReactNode
+}) {
+  const id = useId()
+  return (
+    <div
+      tabIndex={0}
+      aria-describedby={id}
+      className={`group relative cursor-default rounded-xl outline-none hover:z-30 focus:z-30 ${className}`}
+    >
+      {children}
+      <div
+        id={id}
+        role="tooltip"
+        className={`pointer-events-none invisible absolute z-30 w-72 max-w-[85vw] rounded-xl border border-cloud/15 bg-[#1a2234] p-4 text-left opacity-0 shadow-2xl shadow-black/50 transition duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100 ${
+          place === 'below' ? 'top-full mt-2 translate-y-1 group-hover:translate-y-0 group-focus:translate-y-0' : 'bottom-full mb-2 -translate-y-1 group-hover:translate-y-0 group-focus:translate-y-0'
+        } ${POP_ALIGN[align]}`}
+      >
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 [&>svg]:h-4 [&>svg]:w-4 ${info.tint}`}
+          >
+            {info.icon}
+          </span>
+          <p className="font-inter text-sm font-semibold text-cloud">{info.title}</p>
+        </div>
+        <p className="mt-2 font-inter text-sm leading-relaxed text-cloud/70">{info.body}</p>
+      </div>
+    </div>
+  )
+}
+
+function ProtectionFlow() {
+  return (
+    <div className="rounded-2xl border border-cloud/15 bg-cloud/[0.04] p-5 sm:p-8">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <img src="/logo-creme.png" alt="" className="h-6 w-auto" />
+          <span className="font-inter text-xs font-semibold uppercase tracking-[0.18em] text-cloud/70">
+            Vault protection flow
+          </span>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-400/30 bg-teal-400/10 px-2.5 py-1 font-inter text-xs font-medium text-cloud/80">
+          <span className="h-1.5 w-1.5 rounded-full bg-teal-light" aria-hidden="true" />
+          Example
+        </span>
+      </div>
+      <p className="mb-7 mt-2 font-inter text-sm text-cloud/50">Hover over or tap a step to see what happens.</p>
+
+      {/* Withdrawal requested */}
+      <FlowStep info={INFO.request} className="mx-auto max-w-xs">
+        <div className={`${NODE} flex items-center gap-3 border-cloud/25 bg-cloud/[0.05]`}>
+          <WalletIcon className="h-7 w-7 shrink-0 text-cloud/80" />
+          <div>
+            <p className="text-sm font-semibold text-cloud sm:text-base">Withdrawal requested</p>
+            <p className="text-sm text-cloud/70">3.20 ETH</p>
+          </div>
+        </div>
+      </FlowStep>
+      <Drop left="50%" color="guard" />
+
+      {/* Risk engine */}
+      <FlowStep info={INFO.engine} className="mx-auto max-w-sm">
+        <div className={`${NODE} border-teal-400/40 bg-teal-400/[0.08] text-center`}>
+          <p className="flex items-center justify-center gap-2 text-sm font-semibold text-cloud sm:text-base">
+            <img src="/logo-creme.png" alt="" className="h-5 w-auto" />
+            Risk engine
+          </p>
+          <p className="text-xs text-cloud/65 sm:text-sm">Evaluates the withdrawal</p>
+        </div>
+      </FlowStep>
+      <Fork colors={['guard', 'neutral']} />
+
+      {/* Normal / Suspicious */}
+      <div className="grid grid-cols-2 gap-4">
+        <FlowStep info={INFO.normal} align="start">
+          <div className={`${NODE} h-full border-teal-400/50 bg-teal-400/[0.08] text-center`}>
+            <p className="flex items-center justify-center gap-2 text-sm font-semibold text-cloud">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
+              Normal activity
+            </p>
+            <p className="text-xs text-cloud/65 sm:text-sm">Executes instantly</p>
+          </div>
+        </FlowStep>
+        <FlowStep info={INFO.suspicious} align="end">
+          <div className={`${NODE} h-full border-amber-500/60 bg-amber-500/[0.08] text-center`}>
+            <p className="flex items-center justify-center gap-2 text-sm font-semibold text-cloud">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-400" aria-hidden="true" />
+              Suspicious withdrawal
+            </p>
+            <p className="text-xs text-cloud/65 sm:text-sm">Enters Security Queue</p>
+          </div>
+        </FlowStep>
+      </div>
+      <Drop left="75%" color="warn" />
+
+      {/* Security queue */}
+      <FlowStep info={INFO.queue} align="end" className="sm:ml-[20%]">
+        <div className={`${NODE} border-amber-500/60 bg-amber-500/[0.08]`}>
+          <div className="flex items-center justify-between gap-3">
+            <p className="flex items-center gap-2 text-sm font-semibold text-cloud sm:text-base">
+              <ClockIcon className="h-5 w-5 text-amber-400" />
+              Security Queue
+            </p>
+            <span className="font-mono text-sm font-semibold text-amber-400 sm:text-base">12:00:00</span>
+          </div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-amber-500/15">
+            <div className="h-full w-3/5 rounded-full bg-amber-400" />
+          </div>
+          <p className="mt-2.5 text-xs text-cloud/70">Withdrawal delayed. You can still cancel, contain, or recover.</p>
+        </div>
+      </FlowStep>
+      <Fork from="60%" colors={['neutral', 'neutral']} />
+
+      {/* Containment / Recovery — popovers open upward, there's nothing below */}
+      <div className="grid grid-cols-2 gap-4">
+        <FlowStep info={INFO.containment} place="above" align="start">
+          <div className={`${NODE} flex h-full gap-3 border-red-500/60 bg-red-500/[0.08]`}>
+            <LockIcon className="h-6 w-6 shrink-0 text-red-400" />
+            <div>
+              <p className="text-sm font-semibold text-cloud">Containment Mode</p>
+              <p className="text-xs text-cloud/65 sm:text-sm">Freeze all withdrawals for up to 30 days</p>
+            </div>
+          </div>
+        </FlowStep>
+        <FlowStep info={INFO.recovery} place="above" align="end">
+          <div className={`${NODE} flex h-full gap-3 border-blue-500/60 bg-blue-500/[0.08]`}>
+            <SwapIcon className="h-6 w-6 shrink-0 text-blue-400" />
+            <div>
+              <p className="text-sm font-semibold text-cloud">Trusted recovery</p>
+              <p className="text-xs text-cloud/65 sm:text-sm">Route funds to your recovery address</p>
+            </div>
+          </div>
+        </FlowStep>
+      </div>
+    </div>
+  )
+}
+
+// Standalone deep-dive page for the "How it works" link on the landing
 // hero. Same theme/typography as LandingPage, but a normal scrolling page
 // rather than the hero's fixed h-screen layout.
 function ArchitecturePage() {
+  // React Router doesn't scroll to #hash targets on navigation — do it here
+  // so the landing nav's "How it works" / "Architecture" links land correctly.
+  const { hash } = useLocation()
+  useEffect(() => {
+    if (!hash) return
+    document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [hash])
+
   return (
-    <div className="min-h-screen w-full bg-navy text-cloud">
+    <div className="min-h-screen w-full bg-midnight text-cloud">
       {/* Same nav bar as the landing page — logo + wordmark link home,
           Connect Wallet on the right. */}
       <header className="flex items-center justify-between border-b border-cloud/10 px-6 py-4">
         <Link to="/" className="flex items-center gap-2">
-          <img src="/logo-cloud.png" alt="" className="h-7 w-auto" />
-          <span className="hidden font-manrope text-base font-semibold tracking-tight sm:inline">WATCHER</span>
+          <img src="/logo-creme.png" alt="" className="h-8 w-auto" />
+          <span className="hidden font-inter text-base font-semibold tracking-tight sm:inline">WATCHER</span>
         </Link>
-        <ConnectButton />
+        <HeaderConnectButton />
       </header>
 
-      {/* Hero/intro strip */}
-      <section className="landing-fade-up mx-auto max-w-3xl px-6 pb-16 pt-20 text-center">
-        <p className="font-inter text-sm font-semibold uppercase tracking-widest text-teal">How Watcher Works</p>
-        <h1 className="mt-4 font-manrope text-3xl font-bold tracking-tight text-cloud sm:text-4xl">
-          A reaction window for self-custody
-        </h1>
-        <p className="mt-5 font-inter text-base text-cloud/70 sm:text-lg">
-          Watcher is a self-custody security protocol that adds a programmable reaction window between suspicious
-          withdrawal behavior and irreversible fund movement — enforced entirely on-chain, no custodians, no
-          centralized monitor.
-        </p>
-      </section>
+      <HowItWorks />
 
-      {/* The problem */}
-      <section className="mx-auto max-w-5xl px-6 py-16">
-        <h2 className="text-center font-manrope text-2xl font-bold tracking-tight text-cloud sm:text-3xl">
-          The Problem
-        </h2>
-        <p className="mx-auto mt-3 max-w-xl text-center font-inter text-cloud/60">
-          Self-custody gives users complete ownership, but also complete responsibility.
-        </p>
-
-        <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-3">
-          {PROBLEMS.map((problem) => (
-            <div
-              key={problem.title}
-              className="rounded-xl border border-cloud/15 bg-cloud/5 px-5 py-6 text-center"
-            >
-              <p className="mt-3 font-manrope text-base font-semibold text-cloud">{problem.title}</p>
-              <p className="mt-1 font-inter text-sm text-cloud/60">{problem.body}</p>
-            </div>
-          ))}
-        </div>
-
-        <p className="mx-auto mt-10 max-w-2xl rounded-xl border border-teal/30 bg-teal/10 px-6 py-4 text-center font-manrope text-base font-semibold text-cloud">
-          Today's wallets execute instantly. Watcher adds time when behavior looks wrong.
-        </p>
-      </section>
-
-      {/* The core flow diagram — the centerpiece */}
-      <section className="mx-auto max-w-5xl px-6 py-16">
-        <h2 className="text-center font-manrope text-2xl font-bold tracking-tight text-cloud sm:text-3xl">
-          The Core Flow
-        </h2>
-        <p className="mx-auto mt-3 max-w-xl text-center font-inter text-cloud/60">
-          Every withdrawal is evaluated before it executes.
-        </p>
-
-        <div className="mt-10 rounded-2xl border border-cloud/10 bg-cloud/[0.02] p-4 sm:p-8">
-          <CoreFlowDiagram />
-        </div>
-      </section>
-
-      {/* The three-layer architecture */}
-      <section className="mx-auto max-w-6xl px-6 py-16">
-        <h2 className="text-center font-manrope text-2xl font-bold tracking-tight text-cloud sm:text-3xl">
-          The Security Engine
-        </h2>
-        <p className="mx-auto mt-3 max-w-xl text-center font-inter text-cloud/60">
-          Three layers, left to right: what Watcher watches, what it decides, and what happens next.
-        </p>
-
-        <div className="mt-10 flex flex-col items-stretch lg:flex-row">
-          {/* Layer 1 — Behavior Inputs */}
-          <div className="flex-1 rounded-2xl border border-cloud/15 bg-cloud/5 p-6">
-            <span className="text-2xl" aria-hidden="true">
-              🔍
-            </span>
-            <h3 className="mt-2 font-manrope text-lg font-semibold text-cloud">Behavior Inputs</h3>
-            <p className="mt-1 font-inter text-sm text-cloud/50">Three detection rules watch every withdrawal.</p>
-            <ul className="mt-4 space-y-3">
-              {DETECTION_RULES.map((rule) => (
-                <li key={rule.name} className="border-t border-cloud/10 pt-3 first:border-t-0 first:pt-0">
-                  <p className="font-manrope text-sm font-semibold text-cloud">{rule.name}</p>
-                  <p className="mt-0.5 font-inter text-sm text-cloud/60">{rule.trigger}</p>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <StageConnector />
-
-          {/* Layer 2 — Risk Engine */}
-          <div className="flex flex-1 flex-col justify-center rounded-2xl border border-teal/30 bg-teal/10 p-6 text-center lg:max-w-[280px]">
-            <span className="text-2xl" aria-hidden="true">
-              ⚖️
-            </span>
-            <h3 className="mt-2 font-manrope text-lg font-semibold text-cloud">Risk Engine</h3>
-            <p className="mt-2 font-inter text-sm text-cloud/70">
-              Decides whether a withdrawal is safe to execute now, or suspicious enough to hold.
-            </p>
-          </div>
-
-          <StageConnector />
-
-          {/* Layer 3 — Recovery Layer */}
-          <div className="flex-1 rounded-2xl border border-cloud/15 bg-cloud/5 p-6">
-            <span className="text-2xl" aria-hidden="true">
-              🛡️
-            </span>
-            <h3 className="mt-2 font-manrope text-lg font-semibold text-cloud">Recovery Layer</h3>
-            <p className="mt-1 font-inter text-sm text-cloud/50">What's available once something is flagged.</p>
-            <ul className="mt-4 space-y-3">
-              {RECOVERY_LAYER_ITEMS.map((item) => (
-                <li key={item.name} className="border-t border-cloud/10 pt-3 first:border-t-0 first:pt-0">
-                  <p className="font-manrope text-sm font-semibold text-cloud">{item.name}</p>
-                  <p className="mt-0.5 font-inter text-sm text-cloud/60">{item.body}</p>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      {/* Ledger Authorization callout */}
-      <section className="mx-auto max-w-3xl px-6 py-16">
-        <div className="rounded-2xl border border-teal/30 bg-teal/10 p-8 text-center">
-          <span className="text-3xl" aria-hidden="true">
-            🔑
-          </span>
-          <h2 className="mt-3 font-manrope text-xl font-bold tracking-tight text-cloud">Ledger Authorization</h2>
-          <p className="mx-auto mt-3 max-w-xl font-inter text-sm text-cloud/70 sm:text-base">
-            If a Ledger hardware signer is registered, a queued withdrawal can be authorized early with a hardware
-            signature instead of waiting the full 12 hours. Even an attacker who compromises the software wallet
-            cannot execute the withdrawal without physical access to the registered Ledger device.
-          </p>
-        </div>
+      {/* Protection flow — each step explains itself on hover/tap */}
+      <section id="protection-flow" className="scroll-mt-6 mx-auto max-w-3xl px-6 py-16">
+        <ProtectionFlow />
       </section>
 
       {/* Credentials strip — same badges as the landing hero */}
@@ -303,7 +451,7 @@ function ArchitecturePage() {
                 {credential.icon}
               </span>
               <div className="text-left">
-                <p className="font-manrope text-sm font-semibold text-cloud">{credential.title}</p>
+                <p className="font-inter text-sm font-semibold text-cloud">{credential.title}</p>
                 <p className="font-inter text-xs text-cloud/50">{credential.subtitle}</p>
               </div>
             </div>
@@ -315,9 +463,9 @@ function ArchitecturePage() {
       <section className="px-6 pb-24 pt-4 text-center">
         <Link
           to="/app"
-          className="inline-block rounded-lg bg-teal px-8 py-3 font-inter text-sm font-semibold text-cloud transition-colors hover:bg-teal/90 sm:text-base"
+          className="inline-block rounded-lg bg-guard px-8 py-3 font-inter text-sm font-semibold text-cloud transition-colors hover:bg-guard/90 sm:text-base"
         >
-          Protect My Wallet
+          Protect my assets <span aria-hidden="true">→</span>
         </Link>
       </section>
     </div>

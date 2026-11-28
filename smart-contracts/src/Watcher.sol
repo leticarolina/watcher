@@ -2,24 +2,32 @@
 pragma solidity ^0.8.20;
 
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 
 /**
  * @title Watcher
  * @author Leticia Azevedo (@letiweb3)
- * @notice Watcher is a self-custody security vault that protects users from instant fund drainage
+ * @notice Watcher is a self-custody security protocol that protects instant fund drainage
  * by introducing behavioral risk detection on withdrawals. Suspicious or large withdrawals are
- * delayed instead of executed immediately, giving users a reaction window to cancel, lock the
- * vault, or route funds to a pre-registered safe address before any funds leaves the contract.
- * @dev Withdrawals are evaluated against three behavioral rules: large withdrawal threshold (>60%),
- * test-probe pattern detection (<5% followed by any withdrawal), and cumulative 72-hour window
- * tracking (>30%). Each user's state is fully isolated. Emergency lock accepts a user-defined
- * duration (1h to 30 days) and can only be extended, never shortened. Safe address changes
- * require a 24-hour delay and are blocked during emergency lock.
- * Deployed on Monad Testnet. 1st Place — Monad Hackathon 2026.
+ * delayed instead of executed immediately, giving users a reaction window to cancel, lock or
+ * route funds to a pre-registered safe address before any funds leaves.
+ * @dev Withdrawals are evaluated against three behavioral rules, any single match delays the withdrawal:
+ * RULE 1 (large withdrawal): amount exceeds the user’s configurable threshold (10–100%, default 60%);
+ * tightening applies instantly, loosening requires a 24-hour delay.
+ * RULE 2 (probe detection): a small withdrawal (<5% of balance) was executed within the last 72 hours,
+ * flagging a test-probe staged attack pattern.
+ * RULE 3 (cumulative window): total withdrawals in the last 72 hours exceed 30% of balance,
+ * defending against slow drain across multiple transactions.
+ * Each user’s state is isolated. Emergency lock accepts a user-defined duration (1h to 30 days),
+ * can only be extended never shortened, and blocks all outflows while active.
+ * Safe address changes require a 24-hour delay and are blocked during emergency lock.
  */
-contract Watcher is ReentrancyGuard {
+
+contract Watcher is ReentrancyGuard, Ownable {
+    using SafeERC20 for IERC20;
+
     error AmountZero();
     error InsufficientBalance(uint256 balance);
     error PendingWithdrawExists();
@@ -33,83 +41,134 @@ contract Watcher is ReentrancyGuard {
     error NoPendingSafeChange();
     error SafeChangeDelayNotOver();
     error PendingWithdrawalExists();
-    error TransferFailed();
     error DurationTooShort();
     error DurationTooLong();
     error LockNotExtended();
-    error NoLedgerSignerSet();
-    error InvalidSignature();
-    error LedgerSignerAlreadySet();
-    error PendingLedgerChangeExists();
-    error NoPendingLedgerChange();
-    error LedgerChangeDelayNotOver();
+    error InvalidSafeSlot();
+    error SafeAddressNotRegistered();
+    error ThresholdOutOfBounds();
+    error ThresholdUnchanged();
+    error PendingThresholdChangeExists();
+    error NoPendingThresholdChange();
+    error ThresholdChangeDelayNotOver();
+    error TokenNotAllowed();
+    error TokenAlreadyAllowed();
+    error UseWETH();
 
-    uint256 public constant DELAY = 1 minutes;
-    uint256 public constant MIN_LOCK_DURATION = 1 minutes;
-    uint256 public constant MAX_LOCK_DURATION = 1 hours;
-    uint256 public constant SAFE_ADDRESS_CHANGE_DELAY = 2 minutes;
-    uint256 public constant WINDOW_DURATION_FOR_MAX_WITHDRAW = 5 minutes;
-    uint256 public constant MAX_INSTANT_WITHDRAW_PERCENT = 30;
+    // Rule 1 — large withdrawal threshold
+    uint256 public constant RISKY_WITHDRAWAL_DELAY = 12 hours;
+    uint256 public constant DEFAULT_LARGE_WITHDRAW_PERCENT = 60;
+    uint256 public constant MIN_LARGE_WITHDRAW_PERCENT = 10;
+    uint256 public constant MAX_LARGE_WITHDRAW_PERCENT = 100;
+    uint256 public constant THRESHOLD_CHANGE_DELAY = 24 hours;
 
-    mapping(address => uint256) public balances; //Tracks withdrawable funds
-    mapping(address => WithdrawalRequest) public pendingWithdraw; // Pending withdrawals per user
-    mapping(address => uint256) public lastWithdrawPercent; // Tracks last withdrawal %.
+    // Rule 2 — probe detection
+    uint256 public constant PROBE_DETECTION_WINDOW = 72 hours;
+
+    // Rule 3 — cumulative window
+    uint256 public constant CUMULATIVE_WITHDRAW_WINDOW_DURATION = 72 hours;
+    uint256 public constant MAX_CUMULATIVE_WITHDRAW_PERCENT = 30;
+    uint256 public constant WAD = 1e18;
+    uint256 public constant MAX_CUMULATIVE_WITHDRAW_WAD = (MAX_CUMULATIVE_WITHDRAW_PERCENT * WAD) / 100;
+
+    uint256 public constant MIN_LOCK_DURATION = 1 hours;
+    uint256 public constant MAX_LOCK_DURATION = 30 days;
+    uint256 public constant SAFE_ADDRESS_CHANGE_DELAY = 24 hours;
+
+    mapping(address => mapping(address => uint256)) public balances; // user => token => withdrawable funds
+    mapping(address => mapping(address => WithdrawalRequest)) public pendingWithdraw; // Pending withdrawals per user per token
+    mapping(address => mapping(address => uint256)) public lastProbeTime; // Per token: timestamp of last executed probe withdrawal (<5%), 0 = no probe
     mapping(address => uint256 endTimeout) public lockedUntil; // Tracks until when withdrawal is locked for that user
-    mapping(address => address) public safeAddress; //safe address for each user, used as recovery in case of compromise.
-    mapping(address => address) public pendingSafeAddress; //pending safe address change, requires delay before execution.
-    mapping(address => uint256) public safeChangeUnlockTime; // Tracks when pending safe address change can be executed.
-    mapping(address => uint256) public withdrawnInWindow; // Tracks cumulative withdrawn % in current window for each user
-    mapping(address => uint256) public windowStartTime; // Tracks start time of current window for cumulative withdrawal %
-    mapping(address => address) public ledgerSigner; // Registered Ledger-derived address required to co-sign executeWithdraw, per vault.
-    mapping(address => address) public pendingLedgerSigner; // Pending Ledger signer change, requires delay before execution.
-    mapping(address => uint256) public ledgerSignerChangeUnlockTime; // Tracks when pending Ledger signer change can be executed.
+    mapping(address => address[2]) public safeAddresses; // Two trusted recovery slots per user: 0 = primary, 1 = backup.
+    mapping(address => PendingSafeChange) public pendingSafeChange; // Pending safe address change, requires delay before execution.
+    mapping(address => mapping(address => uint256)) withdrawnInWindow; // Per token: cumulative withdrawn share in current window (WAD, 1e18 = 100%), read via getWindowState
+    mapping(address => mapping(address => uint256)) windowStartTime; // Per token: start time of current window, 0 = never used, read via getWindowState
+    mapping(address => uint256) largeWithdrawPercent; // Rule 1 threshold per user, 0 = use DEFAULT_LARGE_WITHDRAW_PERCENT
+    mapping(address => PendingThresholdChange) public pendingThresholdChange; // Pending Rule 1 threshold raise, requires delay before execution.
+    mapping(address => bool) public allowedTokens; // ERC-20 tokens accepted by the vault
+    address[] internal tokenList; // All allowed tokens, iterated to clear per-token pending withdrawals
 
     //Pending withdrawal structure, each user can only have ONE pending withdrawal.
     struct WithdrawalRequest {
         uint256 amount;
-        uint256 unlockTime; // When execution allowed
-        uint256 requestTime; // Timestamp created
+        uint256 unlockTime;
+        uint256 requestTime;
+    }
+
+    //Pending safe address change, each user can only have ONE pending change.
+    struct PendingSafeChange {
+        address newSafe; // Address to write into the slot, address(0) = no pending change
+        uint8 slot; // Target slot (0 or 1)
+        uint64 unlockTime;
+    }
+
+    //Pending Rule 1 threshold raise, each user can only have ONE pending change.
+    struct PendingThresholdChange {
+        uint8 newPercent; // Requested threshold, 0 = no pending change
+        uint64 unlockTime;
     }
 
     //EVENTS
-    event Deposited(address indexed user, uint256 amount);
-    event WithdrawalRequested(address indexed user, uint256 amount, uint256 unlockTime, uint256 requestTime);
-    event WithdrawalExecuted(address indexed user, uint256 amount);
-    event WithdrawalCancelled(address indexed user, uint256 amount);
+    event Deposited(address indexed user, address indexed token, uint256 amount);
+    event WithdrawalRequested(
+        address indexed user, address indexed token, uint256 amount, uint256 unlockTime, uint256 requestTime
+    );
+    event WithdrawalExecuted(address indexed user, address indexed token, uint256 amount);
+    event WithdrawalCancelled(address indexed user, address indexed token, uint256 amount);
     event EmergencyLockActivated(address indexed user, uint256 lockedUntil);
     event SafeAddressSet(address indexed user, address safe);
-    event SafeAddressChangeRequested(address indexed previousSafe, address indexed newSafe, uint256 unlockTime);
-    event SafeAddressChangeConfirmed(address indexed user, address newSafe);
-    event SafeAddressChangeCancelled(address indexed user); //should show cancelled address too
-    event WithdrawToSafe(address indexed user, address safe, uint256 amount);
-    event LedgerSignerRegistered(address indexed user, address indexed signer);
-    event LedgerSignerChangeRequested(address indexed user, address indexed newSigner, uint256 unlockTime);
-    event LedgerSignerChangeConfirmed(address indexed user, address indexed newSigner);
-    event LedgerSignerChangeCancelled(address indexed user);
+    event SafeAddressChangeRequested(
+        address indexed user, address indexed previousSafe, address indexed newSafe, uint8 slot, uint256 unlockTime
+    );
+    event SafeAddressChangeConfirmed(address indexed user, address newSafe, uint8 slot);
+    event SafeAddressChangeCancelled(address indexed user, address cancelledSafe);
+    event WithdrawToSafe(address indexed user, address indexed token, address safe, uint256 amount);
+    event ThresholdChangeRequested(address indexed user, uint256 newPercent, uint256 unlockTime);
+    event ThresholdChangeApplied(address indexed user, uint256 newPercent);
+    event ThresholdChangeCancelled(address indexed user, uint256 cancelledPercent);
 
-    /// @notice Deposit native token into the vault.
-    /// @dev Balance is tracked internally. Emits Deposited event.
-    function deposit() external payable {
-        if (msg.value == 0) {
-            revert AmountZero();
+    /// @param initialTokens ERC-20 tokens accepted from deployment.
+    constructor(address[] memory initialTokens) Ownable(msg.sender) {
+        for (uint256 i = 0; i < initialTokens.length; i++) {
+            allowedTokens[initialTokens[i]] = true;
+            tokenList.push(initialTokens[i]);
         }
+    }
 
-        balances[msg.sender] += msg.value;
+    /// @notice Allow a new ERC-20 token in the vault. Tokens cannot be removed once added.
+    function addToken(address token) external onlyOwner {
+        if (token == address(0)) revert TokenNotAllowed();
+        if (allowedTokens[token]) revert TokenAlreadyAllowed();
+        allowedTokens[token] = true;
+        tokenList.push(token);
+    }
 
-        emit Deposited(msg.sender, msg.value);
+    /// @notice Deposit an allowed ERC-20 token into the vault.
+    /// @dev Balance is tracked internally per token. Emits Deposited event.
+    function deposit(address token, uint256 amount) external nonReentrant {
+        if (!allowedTokens[token]) revert TokenNotAllowed();
+        if (amount == 0) revert AmountZero();
+        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        balances[msg.sender][token] += amount;
+        emit Deposited(msg.sender, token, amount);
     }
 
     receive() external payable {
-        balances[msg.sender] += msg.value;
+        revert UseWETH();
+    }
 
-        emit Deposited(msg.sender, msg.value);
+    fallback() external payable {
+        revert UseWETH();
     }
 
     /// @notice Attempt a withdrawal. Executes instantly if safe, enters pending queue if risky.
     /// @dev Risk is evaluated by _isRisky before any state changes. Balance is deducted immediately
     /// regardless of outcome to prevent double-spend.
-    /// @param amount The amount of native token to withdraw.
-    function withdraw(uint256 amount) external nonReentrant {
+    /// @param token The token to withdraw.
+    /// @param amount The amount of token to withdraw.
+    function withdraw(address token, uint256 amount) external nonReentrant {
+        if (!allowedTokens[token]) revert TokenNotAllowed();
+
         if (amount == 0) {
             revert AmountZero();
         }
@@ -119,7 +178,7 @@ contract Watcher is ReentrancyGuard {
             revert EmergencyLockOngoing();
         }
 
-        uint256 userBalance = balances[msg.sender];
+        uint256 userBalance = balances[msg.sender][token];
 
         // Ensure user has enough funds
         if (userBalance < amount) {
@@ -127,45 +186,39 @@ contract Watcher is ReentrancyGuard {
         }
 
         // Only ONE pending withdrawal allowed
-        if (pendingWithdraw[msg.sender].amount != 0) {
+        if (pendingWithdraw[msg.sender][token].amount != 0) {
             revert PendingWithdrawExists();
         }
 
-        bool risky = _isRisky(msg.sender, amount, userBalance); //Determine whether withdrawal is risky
-        uint256 withdrawPercent = (amount * 100) / userBalance; // Calculate withdrawal percentage for lastWithdrawPercent tracking
-        lastWithdrawPercent[msg.sender] = withdrawPercent; // Update last withdrawal %
-        balances[msg.sender] -= amount; // Deduct balance immediately
+        bool risky = _isRisky(msg.sender, token, amount, userBalance); //Determine whether withdrawal is risky
+        balances[msg.sender][token] -= amount; // Deduct balance immediately
 
         //if risky - create a pending request
         if (risky) {
-            uint256 unlockTime = block.timestamp + DELAY;
+            uint256 unlockTime = block.timestamp + RISKY_WITHDRAWAL_DELAY;
 
-            pendingWithdraw[msg.sender] =
+            pendingWithdraw[msg.sender][token] =
                 WithdrawalRequest({amount: amount, unlockTime: unlockTime, requestTime: block.timestamp});
 
-            emit WithdrawalRequested(msg.sender, amount, unlockTime, block.timestamp);
+            emit WithdrawalRequested(msg.sender, token, amount, unlockTime, block.timestamp);
 
             return;
         }
 
         // Send funds immediately if not risky and update withdrawal window tracking
-        _updateWithdrawWindow(msg.sender, withdrawPercent);
-        _sendEth(msg.sender, amount);
+        _updateWithdrawWindow(msg.sender, token, amount, userBalance);
+        _recordProbe(msg.sender, token, amount, userBalance);
+        _sendToken(token, msg.sender, amount);
 
-        emit WithdrawalExecuted(msg.sender, amount);
+        emit WithdrawalExecuted(msg.sender, token, amount);
     }
 
     /// @notice Execute a pending withdrawal after the delay has expired.
     /// @dev Blocked during emergency lock even if the pending request was created before the lock.
     /// This prevents an attacker who queued a withdrawal from executing it after the user locks.
-    /// If a Ledger signer is registered for msg.sender, a signature over
-    /// keccak256(abi.encodePacked(msg.sender, pendingWithdraw[msg.sender].amount, block.chainid))
-    /// must be provided and must recover to the registered ledgerSigner, adding a hardware-wallet
-    /// co-signature requirement on top of the existing delay. If no Ledger signer is registered,
-    /// the signature parameter is ignored and execution proceeds as before.
-    /// @param signature ECDSA signature from the registered Ledger signer, or empty bytes if none is registered.
-    function executeWithdraw(bytes calldata signature) external nonReentrant {
-        WithdrawalRequest storage req = pendingWithdraw[msg.sender];
+    /// @param token The token of the pending withdrawal.
+    function executeWithdraw(address token) external nonReentrant {
+        WithdrawalRequest storage req = pendingWithdraw[msg.sender][token];
         uint256 executeAmount = req.amount;
 
         if (executeAmount == 0) {
@@ -174,47 +227,39 @@ contract Watcher is ReentrancyGuard {
         if (block.timestamp < req.unlockTime) {
             revert TimeoutNotOver();
         }
+        // Defense-in-depth: unreachable, emergencyLock cancels pending withdrawals
         if (block.timestamp < lockedUntil[msg.sender]) {
             revert EmergencyLockOngoing();
         }
 
-        address signer = ledgerSigner[msg.sender];
-        if (signer != address(0)) {
-            bytes32 hash = keccak256(abi.encodePacked(msg.sender, executeAmount, block.chainid));
-            address recovered = ECDSA.recover(MessageHashUtils.toEthSignedMessageHash(hash), signature);
+        delete pendingWithdraw[msg.sender][token];
 
-            if (recovered != signer) {
-                revert InvalidSignature();
-            }
-        }
+        uint256 balanceBeforeRequest = balances[msg.sender][token] + executeAmount;
+        _updateWithdrawWindow(msg.sender, token, executeAmount, balanceBeforeRequest);
+        _recordProbe(msg.sender, token, executeAmount, balanceBeforeRequest);
+        _sendToken(token, msg.sender, executeAmount);
 
-        delete pendingWithdraw[msg.sender];
-
-        uint256 balanceBeforeRequest = balances[msg.sender] + executeAmount;
-        uint256 percent = (executeAmount * 100) / balanceBeforeRequest;
-        _updateWithdrawWindow(msg.sender, percent);
-        _sendEth(msg.sender, executeAmount);
-
-        emit WithdrawalExecuted(msg.sender, executeAmount);
+        emit WithdrawalExecuted(msg.sender, token, executeAmount);
     }
 
     /// @notice Cancel a pending withdrawal and restore funds to the vault balance.
-    /// @dev intentionally does NOT reset lastWithdrawPercent. Resetting would allow an attacker
-    /// to erase their probe history by cancelling a flagged withdrawal and repeating the sequence.
+    /// @dev intentionally does NOT touch lastProbeTime. It is only written when funds actually leave
+    /// the vault, so an attacker cannot erase their probe history by cancelling a flagged withdrawal.
     /// Cancellation is permitted during emergency lock.
-    function cancelWithdraw() external {
-        WithdrawalRequest storage req = pendingWithdraw[msg.sender];
+    /// @param token The token of the pending withdrawal.
+    function cancelWithdraw(address token) external {
+        WithdrawalRequest storage req = pendingWithdraw[msg.sender][token];
         uint256 amount = req.amount;
 
         if (amount == 0) {
             revert NoPendingWithdraw();
         }
 
-        balances[msg.sender] += amount;
+        balances[msg.sender][token] += amount;
 
-        delete pendingWithdraw[msg.sender];
+        delete pendingWithdraw[msg.sender][token];
 
-        emit WithdrawalCancelled(msg.sender, amount);
+        emit WithdrawalCancelled(msg.sender, token, amount);
     }
 
     /// @notice Activate emergency lock for a user-defined duration.
@@ -224,7 +269,7 @@ contract Watcher is ReentrancyGuard {
     /// user's vault balance. This prevents an attacker who queued a withdrawal from executing it
     /// after the user locks — the funds are returned to the vault and the request is erased.
     /// Blocks withdraw, executeWithdraw, requestSafeAddressChange, confirmSafeAddressChange,
-    /// and withdrawToSafe while active.
+    /// withdrawToSafe, threshold raises and confirmThresholdChange while active.
     /// @param duration Lock duration in seconds. Must be between MIN_LOCK_DURATION and MAX_LOCK_DURATION.
     function emergencyLock(uint256 duration) external {
         if (duration < MIN_LOCK_DURATION) revert DurationTooShort();
@@ -234,12 +279,15 @@ contract Watcher is ReentrancyGuard {
         if (unlockTime < lockedUntil[msg.sender]) revert LockNotExtended();
         lockedUntil[msg.sender] = unlockTime;
 
-        // Auto-cancel any pending withdrawal on lock
-        uint256 pending = pendingWithdraw[msg.sender].amount;
-        if (pending != 0) {
-            balances[msg.sender] += pending;
-            delete pendingWithdraw[msg.sender];
-            emit WithdrawalCancelled(msg.sender, pending);
+        // Auto-cancel any pending withdrawal on lock, across every allowed token
+        for (uint256 i = 0; i < tokenList.length; i++) {
+            address token = tokenList[i];
+            uint256 pending = pendingWithdraw[msg.sender][token].amount;
+            if (pending != 0) {
+                balances[msg.sender][token] += pending;
+                delete pendingWithdraw[msg.sender][token];
+                emit WithdrawalCancelled(msg.sender, token, pending);
+            }
         }
 
         emit EmergencyLockActivated(msg.sender, unlockTime);
@@ -253,79 +301,135 @@ contract Watcher is ReentrancyGuard {
 
     /// @notice Evaluates whether a withdrawal should be delayed based on behavioral risk rules.
     /// @dev Three independent rules are evaluated, any single match flags the withdrawal as risky.
-    /// Rule 1: amount exceeds 60% of current balance — defends against instant full-balance drain.
-    /// Rule 2: lastWithdrawPercent < 5% — defends against test-probe staged attack pattern.
+    /// Rule 1: amount exceeds the user's large-withdrawal threshold (default 60%) of current balance —
+    /// defends against instant full-balance drain.
+    /// Rule 2: a probe (<5% of balance) was executed within the last PROBE_DETECTION_WINDOW — defends against
+    /// test-probe staged attack pattern.
     /// Rule 3: cumulative withdrawals in the last 72 hours exceed 30% — defends against slow drain.
     /// @param user The address being evaluated.
+    /// @param token The token being withdrawn.
     /// @param amount The withdrawal amount being requested.
-    /// @param balance The user's current vault balance before deduction.
+    /// @param balance The user's current vault balance of token before deduction.
     /// @return bool True if the withdrawal should be delayed, false if it can execute instantly.
-    function _isRisky(address user, uint256 amount, uint256 balance) internal view returns (bool) {
-        // RULE 1: amount > 60% of balance
-        bool largeWithdrawal = amount > (balance * 60) / 100;
+    function _isRisky(address user, address token, uint256 amount, uint256 balance) internal view returns (bool) {
+        // RULE 1: amount > threshold % of balance (cross-multiplied, no rounding)
+        bool largeWithdrawal = amount * 100 > balance * _largeWithdrawPercent(user);
 
-        // RULE 2: last withdrawal < 5%
-        uint256 lastPercent = lastWithdrawPercent[user];
+        // RULE 2: probe (< 5%) executed within the last PROBE_DETECTION_WINDOW
+        bool suspiciousPattern = _isProbeActive(user, token);
 
-        bool hasPreviousWithdrawal = lastPercent > 0;
-        bool isLastWithdrawSmall = lastPercent < 5;
-        bool suspiciousPattern = hasPreviousWithdrawal && isLastWithdrawSmall;
-
-        // RULE 3: cumulative withdrawals in last 72h > 30% of balance
-        uint256 currentPercent = (amount * 100) / balance;
-        uint256 accumulated = withdrawnInWindow[user];
-        uint256 startTime = windowStartTime[user];
-        bool cumulativeExceeded = false; // Default to false if no withdrawals in window or window expired
-
-        if (startTime != 0) {
-            bool windowActive = block.timestamp <= startTime + WINDOW_DURATION_FOR_MAX_WITHDRAW;
-
-            if (windowActive) {
-                cumulativeExceeded = accumulated + currentPercent > MAX_INSTANT_WITHDRAW_PERCENT;
-            }
-        }
+        // RULE 3: flag if (already used in the 72h window + this withdrawal's share) > 30%.
+        // Written as multiplication instead of division so nothing gets rounded.
+        (bool windowActive, uint256 used) = _windowUsage(user, token);
+        bool cumulativeExceeded = windowActive && used * balance + amount * WAD > MAX_CUMULATIVE_WITHDRAW_WAD * balance;
 
         return largeWithdrawal || suspiciousPattern || cumulativeExceeded;
     }
 
-    /// @notice Sends ETH to a recipient address using a low-level call.
-    /// @dev Balance state is always updated before this function is called.
-    /// @param to The recipient address.
-    /// @param amount The amount of ETH to send in wei.
-    function _sendEth(address to, uint256 amount) internal {
-        (bool success,) = to.call{value: amount}("");
-
-        if (!success) revert TransferFailed();
+    /// @notice Returns the user's Rule 1 threshold, falling back to DEFAULT_LARGE_WITHDRAW_PERCENT if unset.
+    function _largeWithdrawPercent(address user) internal view returns (uint256) {
+        uint256 percent = largeWithdrawPercent[user];
+        return percent == 0 ? DEFAULT_LARGE_WITHDRAW_PERCENT : percent;
     }
 
-    /// @notice Tracks the cumulative withdrawal percentage within the current 72-hour window.
+    /// @notice Returns true if the user's last executed withdrawal was a probe within PROBE_DETECTION_WINDOW.
+    function _isProbeActive(address user, address token) internal view returns (bool) {
+        uint256 probeTime = lastProbeTime[user][token];
+        return probeTime != 0 && block.timestamp <= probeTime + PROBE_DETECTION_WINDOW;
+    }
+
+    /// @notice Returns whether the user's Rule 3 window is active and the share used in it.
+    /// @dev An expired or never-started window reports (false, 0) even though storage still holds
+    /// the old values; storage is only reset by the next executed withdrawal.
+    /// @return active True if a window started within the last CUMULATIVE_WITHDRAW_WINDOW_DURATION.
+    /// @return used Cumulative withdrawn share in the window (WAD), 0 if not active.
+    function _windowUsage(address user, address token) internal view returns (bool active, uint256 used) {
+        uint256 start = windowStartTime[user][token];
+        active = start != 0 && block.timestamp <= start + CUMULATIVE_WITHDRAW_WINDOW_DURATION;
+        if (active) used = withdrawnInWindow[user][token];
+    }
+
+    /// @notice Returns the largest amount the user can withdraw right now without being delayed.
+    /// @dev Mirrors _isRisky: 0 if a withdrawal is pending or a probe is active (Rule 2), otherwise
+    /// the smaller of the Rule 1 threshold and the share left in an active Rule 3 window.
+    function _instantLimit(address user, address token) internal view returns (uint256) {
+        if (pendingWithdraw[user][token].amount > 0) return 0;
+        if (_isProbeActive(user, token)) return 0; // Rule 2 — next withdrawal will be flagged regardless
+
+        uint256 balance = balances[user][token];
+        uint256 limit = (balance * _largeWithdrawPercent(user)) / 100; // Rule 1 threshold
+
+        (bool windowActive, uint256 used) = _windowUsage(user, token);
+        if (windowActive) {
+            uint256 windowLimit =
+                used >= MAX_CUMULATIVE_WITHDRAW_WAD ? 0 : ((MAX_CUMULATIVE_WITHDRAW_WAD - used) * balance) / WAD; // Rule 3 remaining
+            if (windowLimit < limit) limit = windowLimit;
+        }
+
+        return limit;
+    }
+
+    /// @notice Records whether an executed withdrawal was a probe (< 5% of balance).
+    /// @dev Called only when funds actually leave the vault, never at queue time, so cancelling a
+    /// pending withdrawal cannot erase a probe. Comparison avoids division so tiny amounts are not
+    /// rounded down to 0%.
+    /// @param user The address whose probe state is being updated.
+    /// @param token The token withdrawn.
+    /// @param amount The executed withdrawal amount.
+    /// @param balance The user's vault balance before the withdrawal was deducted.
+    function _recordProbe(address user, address token, uint256 amount, uint256 balance) internal {
+        lastProbeTime[user][token] = amount * 10_000 < balance * 500 ? block.timestamp : 0;
+    }
+
+    /// @notice Sends ERC-20 tokens to a recipient address using SafeERC20.
+    /// @dev Balance state is always updated before this function is called.
+    /// @param token The token to send.
+    /// @param to The recipient address.
+    /// @param amount The amount of token to send.
+    function _sendToken(address token, address to, uint256 amount) internal {
+        IERC20(token).safeTransfer(to, amount);
+    }
+
+    /// @notice Tracks the cumulative withdrawn share within the current 72-hour window.
     /// @dev Three cases: first use (initialize window), window expired (reset window and start fresh),
-    /// window active (accumulate). Percent values are calculated against the user's balance at the
+    /// window active (accumulate). Shares are calculated against the user's balance at the
     /// time of each withdrawal, deposits during an active window do not reset accumulation but do
-    /// dilute future withdrawal percentages since they are calculated against the new larger balance.
+    /// dilute future withdrawal shares since they are calculated against the new larger balance.
+    /// Shares are stored in WAD and rounded up, so rounding can never let a withdrawal under-count.
     /// @param user The address whose window is being updated.
-    /// @param percent The withdrawal percentage to record, calculated as (amount * 100) / balance.
-    function _updateWithdrawWindow(address user, uint256 percent) internal {
-        uint256 start = windowStartTime[user];
+    /// @param token The token withdrawn.
+    /// @param amount The executed withdrawal amount.
+    /// @param balance The user's vault balance before the withdrawal was deducted.
+    function _updateWithdrawWindow(address user, address token, uint256 amount, uint256 balance) internal {
+        uint256 share = (amount * WAD + balance - 1) / balance; // ceil(amount / balance) in WAD
+        uint256 start = windowStartTime[user][token];
 
         // Initialize window if first use
         if (start == 0) {
-            windowStartTime[user] = block.timestamp;
-            withdrawnInWindow[user] = percent;
+            windowStartTime[user][token] = block.timestamp;
+            withdrawnInWindow[user][token] = share;
             return;
         }
 
         // Reset window if 72 hours have passed since start
-        if (block.timestamp > start + WINDOW_DURATION_FOR_MAX_WITHDRAW) {
-            windowStartTime[user] = block.timestamp;
+        if (block.timestamp > start + CUMULATIVE_WITHDRAW_WINDOW_DURATION) {
+            windowStartTime[user][token] = block.timestamp;
 
-            withdrawnInWindow[user] = percent;
+            withdrawnInWindow[user][token] = share;
 
             return;
         }
 
-        // Otherwise accumulate percent in current window
-        withdrawnInWindow[user] += percent;
+        // Otherwise accumulate share in current window
+        withdrawnInWindow[user][token] += share;
+    }
+
+    /// @notice Returns true if the user has a pending withdrawal in any allowed token.
+    function _hasAnyPendingWithdraw(address user) internal view returns (bool) {
+        for (uint256 i = 0; i < tokenList.length; i++) {
+            if (pendingWithdraw[user][tokenList[i]].amount != 0) return true;
+        }
+        return false;
     }
 
     /*
@@ -334,46 +438,58 @@ contract Watcher is ReentrancyGuard {
     ============================================================
     */
 
-    /// @notice Register a trusted recovery address for the first time.
+    /// @notice Register the first trusted recovery address (slot 0).
     /// @dev No delay required for initial setup — there is no existing safe address to protect.
-    /// Once set, use requestSafeAddressChange to change it. The safe address is the destination for withdrawToSafe.
+    /// Only allowed while both slots are empty. Once set, use requestSafeAddressChange to add a
+    /// backup in slot 1 or replace either slot. Registered addresses are the only valid
+    /// destinations for withdrawToSafe.
     /// @param _safe The trusted recovery address to register.
     function setSafeAddress(address _safe) external {
         if (_safe == address(0)) {
             revert InvalidSafeAddress();
         }
 
-        if (safeAddress[msg.sender] != address(0)) {
+        address[2] storage slots = safeAddresses[msg.sender];
+        if (slots[0] != address(0) || slots[1] != address(0)) {
             revert SafeAddressAlreadySet();
         }
         if (_safe == msg.sender) {
             revert InvalidSafeAddress();
         }
 
-        safeAddress[msg.sender] = _safe;
+        slots[0] = _safe;
 
         emit SafeAddressSet(msg.sender, _safe);
     }
 
-    /// @notice Request a change to the registered safe address. Takes effect after 24 hours.
-    /// @dev Blocked during emergency lock. The 24-hour delay prevents an attacker with a
-    /// compromised key from immediately rerouting the safe address and draining via withdrawToSafe.
+    /// @notice Request to write a safe address into a slot. Takes effect after 24 hours.
+    /// @dev Writing to an empty slot 1 adds a backup; writing to a filled slot replaces it.
+    /// Blocked during emergency lock. The 24-hour delay prevents an attacker with a compromised
+    /// key from immediately rerouting a safe address and draining via withdrawToSafe.
     /// Only one pending change allowed at a time. Cannot be requested while a withdrawal is pending.
-    /// @param _newSafe The new trusted recovery address to request.
-    function requestSafeAddressChange(address _newSafe) external {
+    /// Slots can never be cleared: address(0) is never a valid new address.
+    /// @param slot The slot to write (0 = primary, 1 = backup). Slot 0 must already be set.
+    /// @param _newSafe The new trusted recovery address. Must not already be in either slot.
+    function requestSafeAddressChange(uint8 slot, address _newSafe) external {
         if (lockedUntil[msg.sender] > block.timestamp) {
             revert EmergencyLockOngoing();
+        }
+
+        if (slot > 1) {
+            revert InvalidSafeSlot();
         }
 
         if (_newSafe == address(0)) {
             revert InvalidSafeAddress();
         }
 
-        if (safeAddress[msg.sender] == address(0)) {
+        address[2] storage slots = safeAddresses[msg.sender];
+
+        if (slots[0] == address(0)) {
             revert SafeAddressNotSet();
         }
 
-        if (safeAddress[msg.sender] == _newSafe) {
+        if (slots[0] == _newSafe || slots[1] == _newSafe) {
             revert SafeAddressAlreadySet();
         }
 
@@ -381,198 +497,192 @@ contract Watcher is ReentrancyGuard {
             revert InvalidSafeAddress();
         }
 
-        if (pendingSafeAddress[msg.sender] != address(0)) {
+        if (pendingSafeChange[msg.sender].newSafe != address(0)) {
             revert PendingSafeChangeExists();
         }
 
-        if (pendingWithdraw[msg.sender].amount != 0) {
+        if (_hasAnyPendingWithdraw(msg.sender)) {
             revert PendingWithdrawalExists();
         }
 
-        uint256 unlockTime = block.timestamp + SAFE_ADDRESS_CHANGE_DELAY;
+        uint64 unlockTime = uint64(block.timestamp + SAFE_ADDRESS_CHANGE_DELAY);
 
-        pendingSafeAddress[msg.sender] = _newSafe;
-        safeChangeUnlockTime[msg.sender] = unlockTime;
+        pendingSafeChange[msg.sender] = PendingSafeChange({newSafe: _newSafe, slot: slot, unlockTime: unlockTime});
 
-        emit SafeAddressChangeRequested(safeAddress[msg.sender], _newSafe, unlockTime);
+        emit SafeAddressChangeRequested(msg.sender, slots[slot], _newSafe, slot, unlockTime);
     }
 
     /// @notice Confirm a pending safe address change after the delay has expired.
     /// @dev Blocked during emergency lock. An attacker cannot queue a change during lock,
     /// wait for the delay, and confirm it, both request and confirm are blocked while locked.
+    /// Writes the pending address into its requested slot.
     function confirmSafeAddressChange() external {
         if (lockedUntil[msg.sender] > block.timestamp) {
             revert EmergencyLockOngoing();
         }
 
-        address pending = pendingSafeAddress[msg.sender];
+        PendingSafeChange memory pending = pendingSafeChange[msg.sender];
 
-        if (pending == address(0)) {
+        if (pending.newSafe == address(0)) {
             revert NoPendingSafeChange();
         }
 
-        if (block.timestamp < safeChangeUnlockTime[msg.sender]) {
+        if (block.timestamp < pending.unlockTime) {
             revert SafeChangeDelayNotOver();
         }
 
-        safeAddress[msg.sender] = pending;
+        safeAddresses[msg.sender][pending.slot] = pending.newSafe;
 
-        delete pendingSafeAddress[msg.sender];
-        delete safeChangeUnlockTime[msg.sender];
+        delete pendingSafeChange[msg.sender];
 
-        emit SafeAddressChangeConfirmed(msg.sender, pending);
+        emit SafeAddressChangeConfirmed(msg.sender, pending.newSafe, pending.slot);
     }
 
-    /// @notice Cancel a pending safe address change. Restores the previous safe address.
+    /// @notice Cancel a pending safe address change. Both slots keep their current addresses.
     /// @dev Intentionally NOT blocked during emergency lock. Cancelling is always a safe action
     /// and the user may need to cancel a malicious pending change while the vault is locked.
     function cancelSafeAddressChange() external {
-        if (pendingSafeAddress[msg.sender] == address(0)) {
+        address cancelled = pendingSafeChange[msg.sender].newSafe;
+
+        if (cancelled == address(0)) {
             revert NoPendingSafeChange();
         }
 
-        delete pendingSafeAddress[msg.sender];
-        delete safeChangeUnlockTime[msg.sender];
+        delete pendingSafeChange[msg.sender];
 
-        emit SafeAddressChangeCancelled(msg.sender);
+        emit SafeAddressChangeCancelled(msg.sender, cancelled);
     }
 
-    /// @notice Send a specified amount from the vault balance to the registered safe address.
+    /// @notice Send a specified amount from the vault balance to one of the registered safe addresses.
     /// @dev Blocked during emergency lock. The lock is an absolute freeze — nothing leaves
     /// the vault while locked, including withdrawToSafe. This ensures the passive protection
     /// use case (locking for an extended period) cannot be bypassed via the safe address path.
-    /// Accepts a partial or full amount. Updates the withdrawal window with the percentage
-    /// sent relative to the balance at the time of the call. Cannot be called while a
+    /// Accepts a partial or full amount. Cannot be called while a
     /// pending withdrawal exists.
-    /// @param amount The amount of native token to send to the safe address.
-    function withdrawToSafe(uint256 amount) external nonReentrant {
+    /// @param token The token to send.
+    /// @param safe The destination. Must be non-zero and equal to one of the user's two safe slots.
+    /// @param amount The amount of token to send to the safe address.
+    function withdrawToSafe(address token, address safe, uint256 amount) external nonReentrant {
+        if (!allowedTokens[token]) revert TokenNotAllowed();
+
         if (lockedUntil[msg.sender] > block.timestamp) {
             revert EmergencyLockOngoing();
         }
 
         if (amount == 0) revert AmountZero();
 
-        address safe = safeAddress[msg.sender];
         if (safe == address(0)) {
-            revert SafeAddressNotSet();
+            revert InvalidSafeAddress();
         }
 
-        if (pendingWithdraw[msg.sender].amount != 0) {
+        address[2] storage slots = safeAddresses[msg.sender];
+        if (safe != slots[0] && safe != slots[1]) {
+            revert SafeAddressNotRegistered();
+        }
+
+        if (pendingWithdraw[msg.sender][token].amount != 0) {
             revert PendingWithdrawalExists();
         }
 
-        uint256 userBalance = balances[msg.sender];
+        uint256 userBalance = balances[msg.sender][token];
         if (amount > userBalance) revert InsufficientBalance(userBalance);
-        balances[msg.sender] -= amount;
+        balances[msg.sender][token] -= amount;
 
-        // if full balance, set window to 100
-        // if partial, calculate percent normally
-        uint256 percent = (amount * 100) / userBalance;
-        windowStartTime[msg.sender] = block.timestamp;
-        withdrawnInWindow[msg.sender] = percent;
-
-        _sendEth(safe, amount);
-        emit WithdrawToSafe(msg.sender, safe, amount);
+        _sendToken(token, safe, amount);
+        emit WithdrawToSafe(msg.sender, token, safe, amount);
     }
 
     /*
     ============================================================
-                    LEDGER SIGNER MANAGEMENT
+                WITHDRAW THRESHOLD MANAGEMENT
     ============================================================
     */
 
-    /// @notice Register a Ledger hardware wallet-derived address as a required co-signer for executeWithdraw.
-    /// @dev No delay required for initial setup — there is no existing Ledger signer to protect.
-    /// Once set, use requestLedgerSignerChange to change or remove it. This is purely optional:
-    /// a user who never registers a Ledger signer keeps the original executeWithdraw behavior.
-    /// @param signer The Ledger-derived address to register.
-    function registerLedgerSigner(address signer) external {
-        if (ledgerSigner[msg.sender] != address(0)) {
-            revert LedgerSignerAlreadySet();
+    /// @notice Request a change to the Rule 1 large-withdrawal threshold.
+    /// @dev Stricter (lower) values apply instantly, clear any pending raise and are allowed during
+    /// emergency lock, since tightening can only add protection. Looser (higher) values require a
+    /// 24-hour delay so an attacker with a compromised key cannot instantly raise the threshold and
+    /// drain in one withdrawal. Raises are blocked during emergency lock and while another change is
+    /// pending.
+    /// @param newPercent The new threshold. Must be between MIN_LARGE_WITHDRAW_PERCENT and
+    /// MAX_LARGE_WITHDRAW_PERCENT and differ from the current threshold.
+    function requestThresholdChange(uint256 newPercent) external {
+        if (newPercent < MIN_LARGE_WITHDRAW_PERCENT || newPercent > MAX_LARGE_WITHDRAW_PERCENT) {
+            revert ThresholdOutOfBounds();
         }
 
-        if (signer == address(0)) {
-            revert InvalidSignature();
+        uint256 current = _largeWithdrawPercent(msg.sender);
+        if (newPercent == current) {
+            revert ThresholdUnchanged();
         }
 
-        if (signer == msg.sender) {
-            revert InvalidSignature();
+        // Stricter: apply instantly and drop any pending raise
+        if (newPercent < current) {
+            uint256 pendingPercent = pendingThresholdChange[msg.sender].newPercent;
+            if (pendingPercent != 0) {
+                delete pendingThresholdChange[msg.sender];
+                emit ThresholdChangeCancelled(msg.sender, pendingPercent);
+            }
+
+            largeWithdrawPercent[msg.sender] = newPercent;
+
+            emit ThresholdChangeApplied(msg.sender, newPercent);
+            return;
         }
 
-        ledgerSigner[msg.sender] = signer;
-
-        emit LedgerSignerRegistered(msg.sender, signer);
-    }
-
-    /// @notice Request a change to the registered Ledger signer. Takes effect after 24 hours.
-    /// @dev Blocked during emergency lock. The 24-hour delay prevents an attacker with a
-    /// compromised key from immediately swapping out the Ledger signer requirement.
-    /// Passing address(0) requests removal of the Ledger signer requirement entirely.
-    /// Only one pending change allowed at a time.
-    /// @param newSigner The new Ledger-derived address to require, or address(0) to request removal.
-    function requestLedgerSignerChange(address newSigner) external {
+        // Looser: queue behind THRESHOLD_CHANGE_DELAY
         if (lockedUntil[msg.sender] > block.timestamp) {
             revert EmergencyLockOngoing();
         }
 
-        if (ledgerSigner[msg.sender] == address(0)) {
-            revert NoLedgerSignerSet();
+        if (pendingThresholdChange[msg.sender].newPercent != 0) {
+            revert PendingThresholdChangeExists();
         }
 
-        if (ledgerSignerChangeUnlockTime[msg.sender] != 0) {
-            revert PendingLedgerChangeExists();
-        }
+        uint64 unlockTime = uint64(block.timestamp + THRESHOLD_CHANGE_DELAY);
 
-        uint256 unlockTime = block.timestamp + SAFE_ADDRESS_CHANGE_DELAY;
+        pendingThresholdChange[msg.sender] =
+            PendingThresholdChange({newPercent: uint8(newPercent), unlockTime: unlockTime});
 
-        pendingLedgerSigner[msg.sender] = newSigner;
-        ledgerSignerChangeUnlockTime[msg.sender] = unlockTime;
-
-        emit LedgerSignerChangeRequested(msg.sender, newSigner, unlockTime);
+        emit ThresholdChangeRequested(msg.sender, newPercent, unlockTime);
     }
 
-    /// @notice Confirm a pending Ledger signer change after the delay has expired.
-    /// @dev Blocked during emergency lock. If the pending change requested removal (address(0)),
-    /// the ledgerSigner mapping is deleted, restoring unrestricted executeWithdraw for the user.
-    function confirmLedgerSignerChange() external {
+    /// @notice Confirm a pending threshold raise after the delay has expired.
+    /// @dev Blocked during emergency lock, mirroring confirmSafeAddressChange.
+    function confirmThresholdChange() external {
         if (lockedUntil[msg.sender] > block.timestamp) {
             revert EmergencyLockOngoing();
         }
 
-        if (ledgerSignerChangeUnlockTime[msg.sender] == 0) {
-            revert NoPendingLedgerChange();
+        PendingThresholdChange memory pending = pendingThresholdChange[msg.sender];
+
+        if (pending.newPercent == 0) {
+            revert NoPendingThresholdChange();
         }
 
-        if (block.timestamp < ledgerSignerChangeUnlockTime[msg.sender]) {
-            revert LedgerChangeDelayNotOver();
+        if (block.timestamp < pending.unlockTime) {
+            revert ThresholdChangeDelayNotOver();
         }
 
-        address newSigner = pendingLedgerSigner[msg.sender];
+        largeWithdrawPercent[msg.sender] = pending.newPercent;
 
-        if (newSigner == address(0)) {
-            delete ledgerSigner[msg.sender];
-        } else {
-            ledgerSigner[msg.sender] = newSigner;
-        }
+        delete pendingThresholdChange[msg.sender];
 
-        delete pendingLedgerSigner[msg.sender];
-        delete ledgerSignerChangeUnlockTime[msg.sender];
-
-        emit LedgerSignerChangeConfirmed(msg.sender, newSigner);
+        emit ThresholdChangeApplied(msg.sender, pending.newPercent);
     }
 
-    /// @notice Cancel a pending Ledger signer change. Restores the previous Ledger signer requirement.
-    /// @dev Intentionally NOT blocked during emergency lock. Cancelling is always a safe action
-    /// and the user may need to cancel a malicious pending change while the vault is locked.
-    function cancelLedgerSignerChange() external {
-        if (ledgerSignerChangeUnlockTime[msg.sender] == 0) {
-            revert NoPendingLedgerChange();
+    /// @notice Cancel a pending threshold raise. The current threshold is unchanged.
+    /// @dev Intentionally NOT blocked during emergency lock. Cancelling is always a safe action.
+    function cancelThresholdChange() external {
+        uint256 cancelled = pendingThresholdChange[msg.sender].newPercent;
+
+        if (cancelled == 0) {
+            revert NoPendingThresholdChange();
         }
 
-        delete pendingLedgerSigner[msg.sender];
-        delete ledgerSignerChangeUnlockTime[msg.sender];
+        delete pendingThresholdChange[msg.sender];
 
-        emit LedgerSignerChangeCancelled(msg.sender);
+        emit ThresholdChangeCancelled(msg.sender, cancelled);
     }
 
     /*
@@ -581,34 +691,50 @@ contract Watcher is ReentrancyGuard {
     ============================================================
     */
     /// @notice Returns the vault balance for a given user.
-    function getUserVaultBalance(address user) external view returns (uint256) {
-        return balances[user];
+    function getUserVaultBalance(address user, address token) external view returns (uint256) {
+        return balances[user][token];
     }
 
     /// @notice Returns true if the user has an active pending withdrawal.
-    function hasPendingWithdraw(address user) external view returns (bool) {
-        return pendingWithdraw[user].amount > 0;
+    function hasPendingWithdraw(address user, address token) external view returns (bool) {
+        return pendingWithdraw[user][token].amount > 0;
     }
 
     /// @notice Returns the maximum amount the user can withdraw instantly without triggering a delay.
-    function getInstantWithdrawLimit(address user) external view returns (uint256) {
-        if (pendingWithdraw[user].amount > 0) return 0;
+    function getInstantWithdrawLimit(address user, address token) external view returns (uint256) {
+        return _instantLimit(user, token);
+    }
 
-        // If last withdrawal was a small probe, next withdrawal will be flagged regardless
-        if (lastWithdrawPercent[user] > 0 && lastWithdrawPercent[user] < 5) {
-            return 0;
+    /// @notice Returns the user's Rule 3 cumulative window state with expiry applied.
+    /// @dev Shares are WAD-scaled (1e18 = 100% of balance). An expired or never-started window
+    /// returns (0, MAX_CUMULATIVE_WITHDRAW_WAD, 0, 0): the next executed withdrawal starts a new window.
+    /// @return used Share withdrawn in the active window.
+    /// @return remaining Share still allowed before Rule 3 flags a withdrawal (0 if exhausted).
+    /// @return windowStart Timestamp the active window started, 0 if none.
+    /// @return resetsIn Seconds until the active window expires and stops counting, 0 if none.
+    function getWindowState(address user, address token)
+        external
+        view
+        returns (uint256 used, uint256 remaining, uint256 windowStart, uint256 resetsIn)
+    {
+        bool active;
+        (active, used) = _windowUsage(user, token);
+        remaining = used >= MAX_CUMULATIVE_WITHDRAW_WAD ? 0 : MAX_CUMULATIVE_WITHDRAW_WAD - used;
+
+        if (active) {
+            windowStart = windowStartTime[user][token];
+            // Window is active while block.timestamp <= start + duration
+            resetsIn = windowStart + CUMULATIVE_WITHDRAW_WINDOW_DURATION + 1 - block.timestamp;
         }
-
-        return (balances[user] * 60) / 100; // Rule 1 threshold
     }
 
     /// @notice Returns the amount, unlock time, and request time of the user's pending withdrawal.
-    function getPendingWithdraw(address user)
+    function getPendingWithdraw(address user, address token)
         external
         view
         returns (uint256 amount, uint256 unlockTime, uint256 requestTime)
     {
-        WithdrawalRequest memory req = pendingWithdraw[user];
+        WithdrawalRequest memory req = pendingWithdraw[user][token];
 
         return (req.amount, req.unlockTime, req.requestTime);
     }
@@ -630,8 +756,8 @@ contract Watcher is ReentrancyGuard {
     }
 
     /// @notice Returns the remaining delay in seconds before the pending withdrawal can be executed, or zero if ready.
-    function getRemainingPendingTime(address user) external view returns (uint256) {
-        WithdrawalRequest memory req = pendingWithdraw[user];
+    function getRemainingPendingTime(address user, address token) external view returns (uint256) {
+        WithdrawalRequest memory req = pendingWithdraw[user][token];
 
         if (req.amount == 0) {
             return 0;
@@ -645,7 +771,7 @@ contract Watcher is ReentrancyGuard {
     }
 
     /// @notice Returns a full snapshot of the user's vault state in a single call.
-    function getUserState(address user)
+    function getUserState(address user, address token)
         external
         view
         returns (
@@ -658,15 +784,9 @@ contract Watcher is ReentrancyGuard {
             uint256 remainingLockTime
         )
     {
-        balance = balances[user];
-        WithdrawalRequest memory req = pendingWithdraw[user];
-        if (req.amount > 0) {
-            instantLimit = 0;
-        } else if (lastWithdrawPercent[user] > 0 && lastWithdrawPercent[user] < 5) {
-            instantLimit = 0; // Rule 2 — next withdrawal will be flagged regardless
-        } else {
-            instantLimit = (balance * 60) / 100; // Rule 1 threshold
-        }
+        balance = balances[user][token];
+        WithdrawalRequest memory req = pendingWithdraw[user][token];
+        instantLimit = _instantLimit(user, token);
 
         hasPending = req.amount > 0;
 
@@ -683,45 +803,47 @@ contract Watcher is ReentrancyGuard {
         }
     }
 
-    /// @notice Returns the pending safe address change and remaining delay, or zero values if none exists.
-    function getPendingSafeChange(address user) external view returns (address pendingSafe, uint256 remainingTime) {
-        pendingSafe = pendingSafeAddress[user];
-
-        if (pendingSafe == address(0)) {
-            return (address(0), 0);
-        }
-
-        uint256 unlockTime = safeChangeUnlockTime[user];
-
-        if (block.timestamp >= unlockTime) {
-            return (pendingSafe, 0);
-        }
-
-        remainingTime = unlockTime - block.timestamp;
+    /// @notice Returns both safe address slots (0 = primary, 1 = backup). Empty slots are address(0).
+    function getSafeAddresses(address user) external view returns (address[2] memory) {
+        return safeAddresses[user];
     }
 
-    /// @notice Returns the total ETH balance held by the contract across all users.
-    function totalBalance() external view returns (uint256) {
-        return address(this).balance;
-    }
-
-    /// @notice Returns the registered Ledger signer, any pending change, and the remaining delay.
-    /// @dev remainingTime is 0 if there is no pending change or if the delay has already elapsed.
-    /// @param user The address whose Ledger signer state is being queried.
-    function getLedgerSignerState(address user)
+    /// @notice Returns the pending safe address change, its target slot and remaining delay,
+    /// or zero values if none exists.
+    function getPendingSafeChange(address user)
         external
         view
-        returns (address currentSigner, address pendingSigner, uint256 remainingTime)
+        returns (address newSafe, uint8 slot, uint256 remainingTime)
     {
-        currentSigner = ledgerSigner[user];
-        pendingSigner = pendingLedgerSigner[user];
+        PendingSafeChange memory pending = pendingSafeChange[user];
 
-        uint256 unlockTime = ledgerSignerChangeUnlockTime[user];
-
-        if (unlockTime == 0 || block.timestamp >= unlockTime) {
-            return (currentSigner, pendingSigner, 0);
+        if (pending.newSafe == address(0)) {
+            return (address(0), 0, 0);
         }
 
-        remainingTime = unlockTime - block.timestamp;
+        if (block.timestamp >= pending.unlockTime) {
+            return (pending.newSafe, pending.slot, 0);
+        }
+
+        return (pending.newSafe, pending.slot, pending.unlockTime - block.timestamp);
+    }
+
+    /// @notice Returns the user's Rule 1 threshold, any pending raise and its remaining delay.
+    /// @return currentPercent The threshold currently applied (default if never changed).
+    /// @return pendingPercent The pending raise, or 0 if none.
+    /// @return remainingTime Seconds until the pending raise can be confirmed, or 0 if ready or none.
+    function getThresholdState(address user)
+        external
+        view
+        returns (uint256 currentPercent, uint256 pendingPercent, uint256 remainingTime)
+    {
+        currentPercent = _largeWithdrawPercent(user);
+
+        PendingThresholdChange memory pending = pendingThresholdChange[user];
+        pendingPercent = pending.newPercent;
+
+        if (pendingPercent != 0 && block.timestamp < pending.unlockTime) {
+            remainingTime = pending.unlockTime - block.timestamp;
+        }
     }
 }
