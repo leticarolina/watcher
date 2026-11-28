@@ -8,17 +8,17 @@ import { formatAmount, maskAddress } from './lib/format'
 import { markSetupDone } from './lib/setup'
 import { TOKENS, type TokenSlug } from './lib/tokens'
 import type { TokenStatus } from './lib/useTokenOverview'
+import { TokenLogo } from './TokenLogo'
 import {
   AlertIcon,
   CheckIcon,
-  ClockIcon,
   KeyIcon,
   LargeWithdrawalIcon,
   LockIcon,
   Panel,
-  ProbeIcon,
   ShieldCheckIcon,
   StatusPill,
+  RangeSlider,
   btnPrimary,
   btnSecondary,
   inputClass,
@@ -156,7 +156,10 @@ function AssetStep({
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-base font-semibold text-cloud">{t.symbol}</span>
+                <span className="flex items-center gap-2">
+                  <TokenLogo slug={t.slug} className="h-6 w-6 shrink-0" />
+                  <span className="text-base font-semibold text-cloud">{t.symbol}</span>
+                </span>
                 <span
                   className={`flex h-4 w-4 items-center justify-center rounded-full border ${
                     active ? 'border-cloud bg-cloud' : 'border-sand/40'
@@ -238,12 +241,10 @@ function DepositStep({
 
 const FIXED_RULES = [
   {
-    icon: <ProbeIcon className="h-4 w-4" />,
     title: 'Probe detection',
     detail: 'A withdrawal under 5% of your balance flags the next one for review.',
   },
   {
-    icon: <ClockIcon className="h-4 w-4" />,
     title: 'Rolling window',
     detail: 'Withdrawals adding up to over 30% within 72 hours are queued.',
   },
@@ -308,9 +309,6 @@ function ProtectionStep({
         {/* Rule 1 — the configurable one */}
         <div className="rounded-xl border border-stone p-4">
           <div className="flex items-start gap-3">
-            <span className="status-pill tone-guard flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-              <LargeWithdrawalIcon className="h-4 w-4" />
-            </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-semibold text-cloud">Large withdrawal</p>
@@ -341,15 +339,13 @@ function ProtectionStep({
                   <span className="text-xs text-sand/70">New threshold</span>
                   <span className="text-sm font-semibold text-cloud">{percent}%</span>
                 </div>
-                <input
-                  type="range"
+                <RangeSlider
                   min={min}
                   max={current}
                   step={5}
                   value={percent}
-                  onChange={(e) => setPercent(Number(e.target.value))}
-                  className="w-full accent-guard"
-                  aria-label="Large withdrawal threshold"
+                  onChange={setPercent}
+                  label="Large withdrawal threshold"
                 />
                 <p className="text-xs text-sand/60">
                   Lower = stricter. Tightening applies instantly. Loosening later takes a 24-hour delay, so an attacker
@@ -375,9 +371,6 @@ function ProtectionStep({
         {/* Rules 2 & 3 — fixed in the contract */}
         {FIXED_RULES.map((rule) => (
           <div key={rule.title} className="flex items-start gap-3 rounded-xl border border-stone p-4">
-            <span className="status-pill tone-guard flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
-              {rule.icon}
-            </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-semibold text-cloud">{rule.title}</p>

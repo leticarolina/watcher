@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { ConnectButton } from '@rainbow-me/rainbowkit'
+import { HeaderConnectButton } from './WalletConnect'
 import './LandingPage.css'
 import SecurityScenario from './SecurityScenario'
 
@@ -7,17 +7,11 @@ import SecurityScenario from './SecurityScenario'
 const DESCRIPTION =
   'A self-custody security protocol that detects suspicious withdrawal behavior on-chain and creates a programmable reaction window before funds leave your wallet.'
 
-// Actual hackathon credentials (see README.md) — no fabricated placeholders.
-const CREDENTIALS = [
-  { title: '1st Place', subtitle: 'Monad Hackathon São Paulo 2026' },
-  { title: 'Continuity Track', subtitle: 'ETHGlobal ETHOnline 2026' },
-] as const
 
 const REPO_URL = 'https://github.com/leticarolina/watcher'
 
 const NAV_LINKS = [
-  { label: 'How it works', to: '/architecture#core-flow' },
-  { label: 'Architecture', to: '/architecture#security-engine' },
+  { label: 'How it works', to: '/architecture' },
   { label: 'Security', href: `${REPO_URL}/blob/main/SECURITY.md` },
 ] as const
 
@@ -34,7 +28,7 @@ function LandingPage() {
       <div>
         <header className="landing-fade-up flex items-center justify-between gap-6 border-b border-cloud/10 px-6 py-4">
           <Link to="/" className="flex items-center gap-2">
-            <img src="/logo-cloud.png" alt="" className="h-7 w-auto" />
+            <img src="/logo-creme.png" alt="" className="h-8 w-auto" />
             <span className="text-base font-semibold tracking-tight">WATCHER</span>
           </Link>
           <div className="flex items-center gap-8">
@@ -61,7 +55,7 @@ function LandingPage() {
                 ),
               )}
             </nav>
-            <ConnectButton />
+            <HeaderConnectButton />
           </div>
         </header>
 
@@ -74,8 +68,11 @@ function LandingPage() {
                 On-chain wallet security
               </p>
 
-              <h1 className="landing-fade-up landing-delay-2 mt-6 text-4xl font-bold leading-[1.08] tracking-tight text-cloud sm:text-5xl lg:text-6xl">
-                Your wallet gets one <span className="text-teal-light">more chance.</span>
+              <h1 className="landing-fade-up landing-delay-2 mt-6 text-balance text-4xl font-bold leading-[1.08] tracking-tight text-cloud sm:text-5xl lg:text-6xl">
+                Your wallet gets{' '}
+                <span className="whitespace-nowrap">
+                  one <span className="text-teal-light">more chance.</span>
+                </span>
               </h1>
 
               <p className="landing-fade-up landing-delay-3 mt-5 text-lg font-medium text-cloud/90 sm:text-xl">
@@ -97,7 +94,7 @@ function LandingPage() {
                   to="/architecture"
                   className="rounded-lg border border-cloud/25 px-6 py-3 text-sm font-semibold text-cloud/90 transition-colors hover:border-cloud/50 hover:text-cloud sm:text-base"
                 >
-                  Explore the architecture
+                  How it works
                 </Link>
               </div>
             </div>
@@ -109,18 +106,6 @@ function LandingPage() {
           </div>
         </main>
 
-        {/* Credibility strip — below the fold, not floating over the hero. */}
-        <section className="border-t border-cloud/10 bg-cloud/[0.02]" aria-label="Recognition">
-          <div className="mx-auto flex max-w-6xl flex-col items-center justify-center gap-x-12 gap-y-3 px-6 py-6 text-sm sm:flex-row">
-            {CREDENTIALS.map((credential) => (
-              <p key={credential.title} className="text-cloud/60">
-                <span className="font-semibold text-cloud">{credential.title}</span>
-                <span className="mx-2 text-cloud/30" aria-hidden="true">·</span>
-                {credential.subtitle}
-              </p>
-            ))}
-          </div>
-        </section>
       </div>
     </div>
   )

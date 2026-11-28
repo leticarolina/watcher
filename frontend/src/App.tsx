@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { ConnectButton } from '@rainbow-me/rainbowkit'
 import { useAccount, useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
 import { zeroAddress } from 'viem'
 import { WATCHER_ADDRESS, watcherContract } from './lib/contract'
@@ -12,6 +11,9 @@ import IntroOverlay from './IntroOverlay'
 import Onboarding from './Onboarding'
 import { isSetupDone } from './lib/setup'
 import SecurityRules, { RulesSummary } from './SecurityRules'
+import { TokenLogo } from './TokenLogo'
+import { ConnectWalletCard, HeaderConnectButton } from './WalletConnect'
+import WithdrawalLimit from './WithdrawalLimit'
 import TokenTab from './TokenTab'
 import {
   AlertIcon,
@@ -20,12 +22,13 @@ import {
   CoinsIcon,
   HomeIcon,
   RecoveryIcon,
-  SettingsIcon,
+  InfoIcon,
   ShieldIcon,
   ClockIcon,
   KeyIcon,
   LockIcon,
   PageHeading,
+  RangeSlider,
   Panel,
   ShieldCheckIcon,
   StatusCard,
@@ -40,6 +43,20 @@ import {
 /* ---------------------------------------------------------------------- */
 /* Containment Mode tab — emergencyLock flow                              */
 /* ---------------------------------------------------------------------- */
+
+const HOUR = 3600
+const DAY = 24 * HOUR
+const LOCK_PRESETS = [HOUR, 6 * HOUR, DAY, 3 * DAY, 7 * DAY, 30 * DAY]
+
+// Hourly up to a day, then 12-hour steps — fine control where it matters
+// without hundreds of near-identical stops out to 30 days.
+function buildLockSteps(min: number, max: number): number[] {
+  const steps = new Set<number>([min])
+  for (let s = HOUR; s <= DAY; s += HOUR) if (s >= min && s <= max) steps.add(s)
+  for (let s = DAY + 12 * HOUR; s <= max; s += 12 * HOUR) if (s >= min) steps.add(s)
+  steps.add(max)
+  return [...steps].sort((a, b) => a - b)
+}
 
 function ContainmentModeTab({
   address,
@@ -68,20 +85,17 @@ function ContainmentModeTab({
   const minLockDuration = minLockDurationData as bigint | undefined
   const maxLockDuration = maxLockDurationData as bigint | undefined
 
-  // Slider works directly in seconds now — one control spanning the full
-  // allowed range, with the displayed value auto-formatted (via
-  // formatDuration) rather than driven by a separate unit picker.
-  const sliderMin = minLockDuration !== undefined ? Number(minLockDuration) : undefined
-  const sliderMax = maxLockDuration !== undefined ? Number(maxLockDuration) : undefined
-
-  const [durationSeconds, setDurationSeconds] = useState<number | undefined>(undefined)
-
-  // Default to the minimum allowed duration once the live bounds first load.
-  useEffect(() => {
-    if (durationSeconds === undefined && sliderMin !== undefined) {
-      setDurationSeconds(sliderMin)
-    }
-  }, [sliderMin, durationSeconds])
+  // The slider moves through LOCK_STEPS (hourly up to a day, then 12h
+  // steps), clipped to the contract's live bounds. Its value is an index.
+  const lockSteps = useMemo(
+    () =>
+      minLockDuration !== undefined && maxLockDuration !== undefined
+        ? buildLockSteps(Number(minLockDuration), Number(maxLockDuration))
+        : undefined,
+    [minLockDuration, maxLockDuration],
+  )
+  const [stepIndex, setStepIndex] = useState(0)
+  const durationSeconds = lockSteps?.[Math.min(stepIndex, lockSteps.length - 1)]
 
   const { writeContract, data: hash, isPending: isWaitingForWallet, error: writeError } = useWriteContract()
 
@@ -94,9 +108,9 @@ function ContainmentModeTab({
   useEffect(() => {
     if (isConfirmed) {
       onConfirmed()
-      setDurationSeconds(sliderMin)
+      setStepIndex(0)
     }
-  }, [isConfirmed, onConfirmed, sliderMin])
+  }, [isConfirmed, onConfirmed])
 
   let status = ''
   if (isWaitingForWallet) status = 'waiting for wallet confirmation'
@@ -104,19 +118,7 @@ function ContainmentModeTab({
   else if (isConfirmed) status = 'confirmed'
   else if (isReceiptError || writeError) status = 'failed'
 
-  // The range input's own min/max already keep durationSeconds within
-  // bounds, so this is mostly a defensive check for the brief window before
-  // sliderMin/sliderMax have loaded.
-  let validationError: string | null = null
-  if (durationSeconds !== undefined && minLockDuration !== undefined && maxLockDuration !== undefined) {
-    if (durationSeconds < Number(minLockDuration)) {
-      validationError = `Duration must be at least ${formatDuration(Number(minLockDuration))}.`
-    } else if (durationSeconds > Number(maxLockDuration)) {
-      validationError = `Duration must be at most ${formatDuration(Number(maxLockDuration))}.`
-    }
-  }
-
-  const canSubmit = durationSeconds !== undefined && !validationError && !isWaitingForWallet && !isConfirming
+  const canSubmit = durationSeconds !== undefined && !isWaitingForWallet && !isConfirming
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -163,35 +165,50 @@ function ContainmentModeTab({
 
       <Panel className="p-5">
         <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-2">
+          <div className="space-y-4">
             <div className="flex items-baseline justify-between">
               <span className="text-sm font-medium text-sand/80">Lock duration</span>
-              <span className="text-sm font-semibold text-cloud">
-                {formatDuration(durationSeconds ?? sliderMin ?? 0)}
+              <span className="text-2xl font-semibold tracking-tight text-cloud">
+                {durationSeconds !== undefined ? formatDuration(durationSeconds) : '…'}
               </span>
             </div>
 
-            {sliderMin !== undefined && sliderMax !== undefined ? (
-              <input
-                type="range"
-                min={sliderMin}
-                max={sliderMax}
-                step={600}
-                value={durationSeconds ?? sliderMin}
-                onChange={(e) => setDurationSeconds(Number(e.target.value))}
-                className="w-full accent-lock"
-              />
+            {lockSteps ? (
+              <>
+                <RangeSlider
+                  min={0}
+                  max={lockSteps.length - 1}
+                  step={1}
+                  value={Math.min(stepIndex, lockSteps.length - 1)}
+                  onChange={setStepIndex}
+                  tone="lock"
+                  label="Lock duration"
+                />
+                <div className="flex flex-wrap gap-2">
+                  {LOCK_PRESETS.filter((p) => lockSteps.includes(p)).map((p) => {
+                    const active = durationSeconds === p
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => setStepIndex(lockSteps.indexOf(p))}
+                        aria-pressed={active}
+                        className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-lock/60 bg-lock/15 text-cloud'
+                            : 'border-stone text-sand/70 hover:border-sand/30 hover:text-cloud'
+                        }`}
+                      >
+                        {formatDuration(p)}
+                      </button>
+                    )
+                  })}
+                </div>
+              </>
             ) : (
               <p className="text-sm text-sand/60">Loading duration limits…</p>
             )}
           </div>
-
-          {minLockDuration !== undefined && maxLockDuration !== undefined && (
-            <p className="text-xs text-sand/60">
-              Allowed range: {formatDuration(Number(minLockDuration))} – {formatDuration(Number(maxLockDuration))}
-            </p>
-          )}
-          {validationError && <p className="text-xs text-alert">{validationError}</p>}
 
           <p className="status-card tone-warn px-3 py-2 text-xs text-sand">
             Activating Containment Mode auto-cancels any pending Security Queue withdrawal and refunds it to your
@@ -509,7 +526,7 @@ function OverviewPage({
 
   return (
     <div className="space-y-6">
-      <PageHeading title="Overview" subtitle="Your assets, secured on-chain." />
+      <PageHeading title="Overview" />
       {isLocked && <ContainmentLockBanner lockCountdown={lockCountdown} onViewContainment={onViewContainment} />}
 
       {isNewVault && (
@@ -574,9 +591,7 @@ function OverviewPage({
             return (
               <li key={t.slug}>
                 <Link to={`/app/${t.slug}`} className="group flex items-center gap-4 py-4">
-                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-stone/60 text-sand">
-                    <ShieldIcon className="h-5 w-5" />
-                  </span>
+                  <TokenLogo slug={t.slug} className="h-10 w-10 shrink-0" />
                   <span className="min-w-0 flex-1">
                     <span className="block text-sm font-semibold text-cloud">{t.symbol}</span>
                     <span className="block truncate font-mono text-xs text-sand/60">
@@ -604,7 +619,8 @@ function OverviewPage({
 
 /* ---------------------------------------------------------------------- */
 /* Security — vault status, the security tools, and rule details.         */
-/* On mobile this is also the hub for Recovery / Containment / Settings.  */
+/* On mobile it also lists Recovery / Containment / Info, since the        */
+/* top tab bar that links them is desktop-only.                           */
 /* ---------------------------------------------------------------------- */
 
 const SECURITY_TOOLS: { to: string; label: string; description: string; icon: ReactNode }[] = [
@@ -621,20 +637,18 @@ const SECURITY_TOOLS: { to: string; label: string; description: string; icon: Re
     icon: <LockIcon className="h-5 w-5" />,
   },
   {
-    to: '/app/settings',
-    label: 'Settings',
+    to: '/app/info',
+    label: 'Info',
     description: 'Network and contract details',
-    icon: <SettingsIcon className="h-5 w-5" />,
+    icon: <InfoIcon className="h-5 w-5" />,
   },
 ]
 
 function SecurityPage({
-  statuses,
   isLocked,
   remainingLockTime,
   onViewContainment,
 }: {
-  statuses: Record<TokenSlug, TokenStatus>
   isLocked: boolean | undefined
   remainingLockTime: bigint | undefined
   onViewContainment: () => void
@@ -646,9 +660,11 @@ function SecurityPage({
       <PageHeading title="Security" subtitle="How Watcher is guarding your vault." />
       {isLocked && <ContainmentLockBanner lockCountdown={lockCountdown} onViewContainment={onViewContainment} />}
 
-      <VaultStatusCard statuses={statuses} isLocked={isLocked} lockCountdown={lockCountdown} />
+      <WithdrawalLimit isLocked={isLocked} lockCountdown={lockCountdown} />
 
-      <Panel>
+      {/* Mobile only: the top tab bar (which links these pages) is hidden
+          below md, so this list is the only way to reach them there. */}
+      <Panel className="md:hidden">
         <ul className="divide-y divide-stone">
           {SECURITY_TOOLS.map((tool) => (
             <li key={tool.to}>
@@ -673,10 +689,16 @@ function SecurityPage({
 }
 
 /* ---------------------------------------------------------------------- */
-/* Settings page — read-only connection/contract details for now.         */
+/* Info page — read-only connection/contract details.                     */
 /* ---------------------------------------------------------------------- */
 
-function SettingsPage({ address }: { address: `0x${string}` }) {
+// Hackathon results (see README.md), moved here from the landing page.
+const RECOGNITION = [
+  { title: '1st Place', event: 'Monad Hackathon São Paulo 2026' },
+  { title: 'Continuity Track', event: 'ETHGlobal ETHOnline 2026' },
+] as const
+
+function InfoPage({ address }: { address: `0x${string}` }) {
   const rows: { label: string; value: ReactNode }[] = [
     { label: 'Network', value: 'Sepolia' },
     {
@@ -719,7 +741,7 @@ function SettingsPage({ address }: { address: `0x${string}` }) {
 
   return (
     <div className="max-w-2xl space-y-6">
-      <PageHeading title="Settings" subtitle="Connection and contract details." />
+      <PageHeading title="Info" subtitle="Contract details" />
       <Panel className="divide-y divide-stone">
         {rows.map((row) => (
           <div key={row.label} className="flex items-center justify-between gap-4 px-5 py-3.5 text-sm">
@@ -728,11 +750,18 @@ function SettingsPage({ address }: { address: `0x${string}` }) {
           </div>
         ))}
       </Panel>
-      {/* TODO(threshold) / TODO(safe-slots): configurable Rule 1 threshold and
-          the backup recovery slot will live here once their panels exist. */}
-      <p className="text-xs text-sand/50">
-        Rule thresholds and a backup recovery address will be configurable here in a future release.
-      </p>
+
+      <section>
+        <h2 className="mb-3 text-sm font-semibold text-cloud">Recognition</h2>
+        <Panel className="divide-y divide-stone">
+          {RECOGNITION.map((r) => (
+            <div key={r.title} className="flex items-center justify-between gap-4 px-5 py-3.5 text-sm">
+              <span className="font-medium text-cloud">{r.title}</span>
+              <span className="text-right text-sand/70">{r.event}</span>
+            </div>
+          ))}
+        </Panel>
+      </section>
     </div>
   )
 }
@@ -744,7 +773,7 @@ function SettingsPage({ address }: { address: `0x${string}` }) {
 /* Rendered under the /app/* route; landing page lives in LandingPage.tsx.*/
 /*                                                                        */
 /* On mobile the tab bars give way to a bottom nav (Overview / Assets /    */
-/* Security); Recovery, Containment and Settings are reached from the     */
+/* Security); Recovery, Containment and Info are reached from the         */
 /* Security page there.                                                   */
 /*                                                                        */
 /*   /app             → Overview (all assets)                             */
@@ -753,7 +782,7 @@ function SettingsPage({ address }: { address: `0x${string}` }) {
 /*   /app/security    → Security overview                                 */
 /*   /app/recovery    → Trusted Recovery Address                          */
 /*   /app/containment → Containment Mode                                  */
-/*   /app/settings    → Settings                                          */
+/*   /app/info        → Info (/app/settings redirects here)                */
 /* ---------------------------------------------------------------------- */
 
 // `icon` replaces the text label (label is then used as the accessible name).
@@ -833,7 +862,7 @@ const VAULT_TABS: TabItem[] = [
   { to: '/app/security', label: 'Security' },
   { to: '/app/recovery', label: 'Recovery' },
   { to: '/app/containment', label: 'Containment' },
-  { to: '/app/settings', label: 'Settings', icon: <SettingsIcon className="h-5 w-5" /> },
+  { to: '/app/info', label: 'Info', icon: <InfoIcon className="h-5 w-5" /> },
 ]
 
 // Decorative arcs only behind Recovery and Containment — Vault/Security stay
@@ -845,7 +874,7 @@ const PAGE_MOTIFS: Record<string, Motif> = {
 }
 
 const TOKEN_PATHS = TOKENS.map((t) => `/app/${t.slug}`)
-const SECURITY_PATHS = ['/app/security', '/app/recovery', '/app/containment', '/app/settings']
+const SECURITY_PATHS = ['/app/security', '/app/recovery', '/app/containment', '/app/info']
 
 const BOTTOM_NAV: { to: string; label: string; icon: ReactNode; isActive: (pathname: string) => boolean }[] = [
   { to: '/app', label: 'Overview', icon: <HomeIcon />, isActive: (p) => p === '/app' || p === '/app/' },
@@ -894,7 +923,7 @@ function DefaultTokenRedirect({
   if (isLoading || !allLoaded) {
     return (
       <div className="space-y-6">
-        <PageHeading title="Assets" subtitle="Your assets, secured on-chain." />
+        <PageHeading title="Assets" />
         <p className="text-sm text-sand/70">Loading your vaults…</p>
       </div>
     )
@@ -978,14 +1007,11 @@ function DashboardApp() {
         {/* Header stays full-width edge-to-edge. */}
         <header className="flex items-center justify-between gap-3 border-b border-stone px-6 py-3">
           <Link to="/" className="flex items-center gap-2">
-            <img src="/logo-cloud.png" alt="" className="h-7 w-auto" />
+            <img src="/logo-creme.png" alt="" className="h-8 w-auto" />
             <span className="hidden text-base font-semibold tracking-tight sm:inline">WATCHER</span>
           </Link>
           <div className="flex items-center gap-3">
-            <span className="rounded-full border border-stone bg-slate px-2.5 py-1 text-xs font-medium text-sand/80">
-              Sepolia
-            </span>
-            <ConnectButton />
+            <HeaderConnectButton />
           </div>
         </header>
 
@@ -994,7 +1020,7 @@ function DashboardApp() {
         <div className={`hidden border-b border-stone ${inSetup ? '' : 'md:block'}`}>
           <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 px-6 py-2">
             <TabBar items={tokenTabs} label="Token vaults" />
-            <TabBar items={VAULT_TABS} label="Vault-wide settings" />
+            <TabBar items={VAULT_TABS} label="Vault-wide pages" />
           </div>
         </div>
         {/* Mobile: token switcher only while viewing a token (Assets). */}
@@ -1018,13 +1044,7 @@ function DashboardApp() {
               </Link>
             )}
             {!isReady || !address ? (
-              <div className="flex min-h-[50vh] flex-col items-center justify-center gap-4 text-center">
-                <h1 className="text-2xl font-semibold tracking-tight">Connect a wallet to continue</h1>
-                <p className="max-w-sm text-sm text-sand/70">
-                  Watcher reads your vault directly from the Sepolia contract — nothing to sign until you act.
-                </p>
-                <ConnectButton />
-              </div>
+              <ConnectWalletCard />
             ) : (
               <Routes>
                 <Route
@@ -1080,7 +1100,6 @@ function DashboardApp() {
                   path="security"
                   element={
                     <SecurityPage
-                      statuses={statuses}
                       isLocked={isLocked}
                       remainingLockTime={remainingLockTime}
                       onViewContainment={goToContainment}
@@ -1109,7 +1128,8 @@ function DashboardApp() {
                     />
                   }
                 />
-                <Route path="settings" element={<SettingsPage address={address} />} />
+                <Route path="info" element={<InfoPage address={address} />} />
+                <Route path="settings" element={<Navigate to="/app/info" replace />} />
                 <Route path="*" element={<Navigate to="/app" replace />} />
               </Routes>
             )}

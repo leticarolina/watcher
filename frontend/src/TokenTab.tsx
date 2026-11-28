@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type CSSProperties } from 'react'
 import { useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
 import { decodeEventLog, type Address, type TransactionReceipt } from 'viem'
 import { watcherAbi, watcherContract } from './lib/contract'
@@ -8,6 +8,7 @@ import type { TokenStatus } from './lib/useTokenOverview'
 import ContainmentLockBanner from './ContainmentLockBanner'
 import DepositPanel from './DepositPanel'
 import { RulesSummary } from './SecurityRules'
+import { TOKEN_COLORS, TokenLogo } from './TokenLogo'
 import {
   ClockIcon,
   LockIcon,
@@ -450,7 +451,7 @@ function TokenTab({
 
   const banner = isLocked && <ContainmentLockBanner lockCountdown={lockCountdown} onViewContainment={onViewContainment} />
 
-  const heading = <PageHeading title={`${token.symbol} vault`} subtitle="Your assets, secured on-chain." />
+  const heading = <PageHeading title={`${token.symbol} vault`} />
 
   if (status.isActive === undefined) {
     return (
@@ -472,24 +473,30 @@ function TokenTab({
       <div className="space-y-6">
         {heading}
         {banner}
-        <Panel className="max-w-xl p-5">
-          <p className="text-xs font-medium uppercase tracking-wider text-sand/70">Vault balance</p>
-          {isAdding ? (
-            <div className="mt-4">
-              <h3 className="mb-2 text-sm font-semibold text-cloud">Add {token.symbol}</h3>
-              <DepositPanel status={status} address={address} onConfirmed={refetchAll} />
+        {isAdding ? (
+          <Panel className="max-w-xl p-5">
+            <div className="mb-4 flex items-center gap-3">
+              <TokenLogo slug={token.slug} className="h-8 w-8 shrink-0" />
+              <h3 className="text-sm font-semibold text-cloud">Add {token.symbol}</h3>
             </div>
-          ) : (
-            <div className="mt-4 space-y-4">
-              <p className="text-sm text-sand/70">
-                You don't have any {token.symbol} protected yet. Deposit some to put it under Watcher's rules.
-              </p>
-              <button type="button" onClick={() => setIsAdding(true)} className={btnPrimary}>
-                Add {token.symbol}
-              </button>
-            </div>
-          )}
-        </Panel>
+            <DepositPanel status={status} address={address} onConfirmed={refetchAll} />
+          </Panel>
+        ) : (
+          <div
+            className="glass-stage max-w-xl rounded-2xl border border-white/10 bg-slate/60 px-6 py-12 text-center"
+            style={{ '--glow': TOKEN_COLORS[token.slug] } as CSSProperties}
+          >
+            <TokenLogo slug={token.slug} className="mx-auto h-16 w-16 drop-shadow-[0_8px_24px_rgba(0,0,0,0.45)]" />
+            <h3 className="mt-5 text-lg font-semibold text-cloud">No {token.symbol} protected yet</h3>
+            <p className="mx-auto mt-1 max-w-sm text-sm text-sand/70">
+              Deposit {token.symbol} to put it under Watcher's rules.
+            </p>
+            <button type="button" onClick={() => setIsAdding(true)} className="glass-btn mt-8">
+              <TokenLogo slug={token.slug} className="h-8 w-8 shrink-0" />
+              <span>Add {token.symbol}</span>
+            </button>
+          </div>
+        )}
       </div>
     )
   }

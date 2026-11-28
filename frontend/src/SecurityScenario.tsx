@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertIcon, EyeIcon, LockIcon, ShieldCheckIcon, StatusPill } from './ui'
+import { AlertIcon, LockIcon, ShieldCheckIcon, StatusPill } from './ui'
 
 // Landing-page hero card: a live-looking, fully client-side walkthrough of
 // the moment Watcher exists for — a suspicious withdrawal caught and held in
@@ -54,8 +54,8 @@ function SecurityScenario() {
         {/* Header */}
         <div className="relative flex items-center justify-between gap-3 border-b border-stone pb-4">
           <div className="flex items-center gap-2.5 text-cloud">
-            <EyeIcon className="h-5 w-5 text-sand/80" />
-            <span className="text-base font-medium">Vault protection</span>
+            <img src="/logo-creme.png" alt="" className="h-7 w-auto" />
+            <span className="text-base font-medium">Watcher Account</span>
           </div>
           {phase === 'queued' && (
             <StatusPill tone="warn">
@@ -130,7 +130,7 @@ function SecurityScenario() {
                   onClick={() => setPhase('contained')}
                   className="whitespace-nowrap rounded-lg border border-stone px-4 py-2.5 text-sm font-semibold text-cloud transition-colors hover:bg-stone/50"
                 >
-                  Contain vault
+                  Contain assets
                 </button>
               </div>
             </div>
@@ -152,7 +152,7 @@ function SecurityScenario() {
             <div className="status-card tone-lock mt-4 px-4 py-3.5">
               <p className="tone-text flex items-center gap-2 text-sm font-semibold">
                 <LockIcon className="h-4 w-4" />
-                Vault contained
+                Assets contained
               </p>
               <p className="mt-1 text-xs text-sand/80">
                 The pending withdrawal was cancelled and all withdrawals are frozen until the lock ends.

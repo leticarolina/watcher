@@ -1,4 +1,4 @@
-import type { ReactNode, SVGProps } from 'react'
+import type { CSSProperties, ReactNode, SVGProps } from 'react'
 
 /* ---------------------------------------------------------------------- */
 /* Shared class strings                                                   */
@@ -58,17 +58,57 @@ export function StatusPill({ tone, icon, children }: { tone: Tone; icon?: ReactN
   )
 }
 
+// Styled range input (see .range in index.css). Fill colors are a touch
+// brighter than the status hues so the filled track reads on Slate.
+const RANGE_FILL: Record<'guard' | 'lock', string> = { guard: '#14b8a6', lock: '#ef4444' }
+
+export function RangeSlider({
+  min,
+  max,
+  step,
+  value,
+  onChange,
+  tone = 'guard',
+  label,
+  disabled,
+}: {
+  min: number
+  max: number
+  step: number
+  value: number
+  onChange: (value: number) => void
+  tone?: 'guard' | 'lock'
+  label: string
+  disabled?: boolean
+}) {
+  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(Number(e.target.value))}
+      aria-label={label}
+      className="range"
+      style={{ '--range-fill': RANGE_FILL[tone], '--range-pct': `${pct}%` } as CSSProperties}
+    />
+  )
+}
+
 // Neutral Slate surface for non-status content (forms, lists).
 export function Panel({ className = '', children }: { className?: string; children: ReactNode }) {
   return <div className={`rounded-2xl border border-stone bg-slate ${className}`}>{children}</div>
 }
 
-export function PageHeading({ title, subtitle, aside }: { title: string; subtitle: string; aside?: ReactNode }) {
+export function PageHeading({ title, subtitle, aside }: { title: string; subtitle?: string; aside?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-end justify-between gap-4">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-cloud sm:text-3xl">{title}</h1>
-        <p className="mt-1 text-sm text-sand/70">{subtitle}</p>
+        {subtitle && <p className="mt-1 text-sm text-sand/70">{subtitle}</p>}
       </div>
       {aside}
     </div>
@@ -137,10 +177,11 @@ export const UnlockIcon = (p: IconProps) => (
   </Icon>
 )
 // Gear / cog.
-export const SettingsIcon = (p: IconProps) => (
+export const InfoIcon = (p: IconProps) => (
   <Icon {...p}>
-    <path d="M10.3 3.6a1.7 1.7 0 0 1 3.4 0l.2 1a1.7 1.7 0 0 0 2.5 1.1l.9-.6a1.7 1.7 0 0 1 2.4 2.4l-.6.9a1.7 1.7 0 0 0 1.1 2.5l1 .2a1.7 1.7 0 0 1 0 3.4l-1 .2a1.7 1.7 0 0 0-1.1 2.5l.6.9a1.7 1.7 0 0 1-2.4 2.4l-.9-.6a1.7 1.7 0 0 0-2.5 1.1l-.2 1a1.7 1.7 0 0 1-3.4 0l-.2-1a1.7 1.7 0 0 0-2.5-1.1l-.9.6a1.7 1.7 0 0 1-2.4-2.4l.6-.9a1.7 1.7 0 0 0-1.1-2.5l-1-.2a1.7 1.7 0 0 1 0-3.4l1-.2a1.7 1.7 0 0 0 1.1-2.5l-.6-.9a1.7 1.7 0 0 1 2.4-2.4l.9.6a1.7 1.7 0 0 0 2.5-1.1z" />
-    <circle cx="12" cy="12" r="3" />
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11v5" />
+    <path d="M12 7.5h.01" />
   </Icon>
 )
 export const ClockIcon = (p: IconProps) => (
@@ -193,6 +234,21 @@ export const CoinsIcon = (p: IconProps) => (
     <ellipse cx="9" cy="7" rx="5.5" ry="2.5" />
     <path d="M3.5 7v4c0 1.4 2.5 2.5 5.5 2.5S14.5 12.4 14.5 11V7" />
     <path d="M9.5 16.3c.9.4 2.1.7 3.5.7 3 0 5.5-1.1 5.5-2.5v-4c0-1.2-1.8-2.2-4.2-2.4" />
+  </Icon>
+)
+export const WalletIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H18v3" />
+    <rect x="4" y="8" width="16" height="11" rx="2.5" />
+    <path d="M20 11.5h-3.5a2 2 0 0 0 0 4H20" />
+  </Icon>
+)
+export const SwapIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M16 3.5 19.5 7 16 10.5" />
+    <path d="M19.5 7H5" />
+    <path d="M8 13.5 4.5 17 8 20.5" />
+    <path d="M4.5 17H19" />
   </Icon>
 )
 export const EyeIcon = (p: IconProps) => (
