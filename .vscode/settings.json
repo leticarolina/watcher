@@ -1,2 +1,6 @@
 {
+  // Use the frontend's own TypeScript (6.x) instead of VS Code's bundled
+  // 5.x, which misreads wagmi's writeContract types and shows false errors.
+  "typescript.tsdk": "frontend/node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true
 }

@@ -196,6 +196,18 @@ export const ProbeIcon = (p: IconProps) => (
     <path d="M20 20l-4.2-4.2" />
   </Icon>
 )
+export const CopyIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
+    <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+  </Icon>
+)
+// Pulse line — rolling / cumulative activity.
+export const ActivityIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 12h4l2.5-6 5 12 2.5-6h4" />
+  </Icon>
+)
 export const LargeWithdrawalIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M12 4v11M7.5 10.5L12 15l4.5-4.5" />

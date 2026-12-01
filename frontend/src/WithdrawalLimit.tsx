@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
 import { watcherContract } from './lib/contract'
 import { formatDuration, useCountdownSeconds } from './lib/format'
 import { useWithdrawalLimit } from './lib/useWithdrawalLimit'
-import { ClockIcon, Panel, RangeSlider, ShieldCheckIcon, StatusCard, btnPrimary, btnSecondary } from './ui'
+import { ClockIcon, InfoIcon, Panel, RangeSlider, ShieldCheckIcon, btnPrimary, btnSecondary } from './ui'
 
 // One write's wallet → pending → confirmed/failed lifecycle. Calls
 // onConfirmed once the receipt lands so the limit is re-read.
@@ -28,12 +28,11 @@ function useLimitTx(onConfirmed: () => void) {
 
 const STEP = 5
 
-// Security page: the user's large-withdrawal limit, laid out like the
-// Recovery and Containment pages — a status card that makes the current
-// limit prominent, next to a panel to adjust it. Lowering the limit is
-// stricter and the contract applies it right away; raising it is queued
-// behind THRESHOLD_CHANGE_DELAY, and the card switches to "Change pending"
-// with Confirm / Cancel.
+// Security page: the user's large-withdrawal threshold — a hero card that
+// makes the active threshold prominent, next to a panel to adjust it.
+// Lowering is stricter and the contract applies it right away; raising is
+// queued behind THRESHOLD_CHANGE_DELAY, and the card switches to "Threshold
+// change pending" with Confirm / Cancel.
 export default function WithdrawalLimit({
   isLocked,
   lockCountdown,
@@ -69,57 +68,62 @@ export default function WithdrawalLimit({
   const hasPending = pending !== undefined
 
   /* ---------------------------- status card --------------------------- */
-  const statusCard = hasPending ? (
-    <StatusCard tone="warn" icon={<ClockIcon />} label="Withdrawal limit" title="Change pending" className="h-full">
-      <p>
-        Current limit: <span className="font-semibold text-cloud">{current ?? '…'}%</span>
+  const statusCard = (
+    <div className={`status-hero tone-${hasPending ? 'warn' : 'guard'} flex h-full flex-col p-6`}>
+      <span className="icon-tile h-10 w-10 [&>svg]:h-5 [&>svg]:w-5">
+        {hasPending ? <ClockIcon /> : <ShieldCheckIcon />}
+      </span>
+      <p className="mt-4 text-xs font-semibold uppercase tracking-wide text-sand/70">
+        {hasPending ? 'Threshold change pending' : 'Active large-withdrawal threshold'}
       </p>
-      <p>
-        {isReady ? (
-          <>
-            Ready to move to <span className="font-semibold text-cloud">{pending}%</span>
-          </>
+      <p className="tone-ink mt-2 text-5xl leading-none font-bold tracking-tight tabular-nums">{current ?? '…'}%</p>
+      <div className="mt-4 max-w-xs space-y-1 text-sm leading-relaxed text-sand/70">
+        {hasPending ? (
+          <p>
+            {isReady ? (
+              <>
+                Ready to move to <span className="font-semibold text-cloud">{pending}%</span>. Until confirmed,
+                withdrawals over {current ?? '…'}% of the balance stay queued.
+              </>
+            ) : (
+              <>
+                Moving to <span className="font-semibold text-cloud">{pending}%</span> in{' '}
+                <span className="font-mono text-cloud">{countdown !== undefined ? formatDuration(countdown) : '…'}</span>.
+                The current threshold applies until then.
+              </>
+            )}
+          </p>
         ) : (
-          <>
-            Moving to <span className="font-semibold text-cloud">{pending}%</span> in{' '}
-            <span className="font-mono">{countdown !== undefined ? formatDuration(countdown) : '…'}</span>
-          </>
+          <p>
+            Withdrawals over {current ?? '…'}% of the balance are queued by this rule. Other rules can also trigger a
+            delay.
+          </p>
         )}
-      </p>
-    </StatusCard>
-  ) : (
-    <StatusCard
-      tone="guard"
-      icon={<ShieldCheckIcon />}
-      label="Withdrawal limit"
-      title={<span className="text-3xl font-semibold tracking-tight">{current ?? '…'}%</span>}
-      className="h-full"
-    >
-      <p>Withdrawals over {current ?? '…'}% of your balance are flagged and delayed.</p>
-    </StatusCard>
+      </div>
+    </div>
   )
 
   /* ---------------------------- action panel -------------------------- */
-  let actionPanel
+  let actionPanel: ReactNode
   if (hasPending) {
     actionPanel = (
-      <Panel className="flex h-full flex-col justify-center space-y-3 p-5">
-        <h3 className="text-sm font-semibold text-cloud">Confirm or cancel the change</h3>
-        <p className="text-xs leading-relaxed text-sand/60">
+      <Panel className="flex h-full flex-col gap-3 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-sm font-semibold text-cloud">Confirm or cancel the change</h2>
+          <span className="tone-warn tone-ink text-sm font-semibold tabular-nums">{pending}% pending</span>
+        </div>
+        <p className="-mt-2 text-xs text-sand/60">
           {isReady
-            ? `Confirm to switch your limit to ${pending}%, or cancel to keep it at ${current ?? '…'}%.`
-            : `You can confirm once the ${delayText} wait is over. Cancel any time to keep your limit at ${current ?? '…'}%.`}
+            ? `Confirm to switch your threshold to ${pending}%, or cancel to keep it at ${current ?? '…'}%.`
+            : `You can confirm once the ${delayText} wait is over. Cancel any time to keep it at ${current ?? '…'}%.`}
         </p>
+        <Callout title={isReady ? 'The waiting period is over.' : `Raising the threshold requires a ${delayText} delay.`}>
+          {isReady
+            ? 'Nothing changes until you confirm.'
+            : 'This gives you time to cancel if the change was not made by you.'}
+        </Callout>
         {isLocked && isReady && <p className="text-xs text-lock">{lockText} You can confirm once it ends.</p>}
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => confirm.writeContract({ ...watcherContract, functionName: 'confirmThresholdChange' })}
-            disabled={!isReady || confirm.busy || Boolean(isLocked)}
-            className={btnPrimary}
-          >
-            Confirm change
-          </button>
+        <div className="mt-auto flex flex-wrap justify-end gap-2">
           <button
             type="button"
             onClick={() => cancel.writeContract({ ...watcherContract, functionName: 'cancelThresholdChange' })}
@@ -127,6 +131,14 @@ export default function WithdrawalLimit({
             className={btnSecondary}
           >
             Cancel change
+          </button>
+          <button
+            type="button"
+            onClick={() => confirm.writeContract({ ...watcherContract, functionName: 'confirmThresholdChange' })}
+            disabled={!isReady || confirm.busy || Boolean(isLocked)}
+            className={btnPrimary}
+          >
+            Confirm {pending}% threshold
           </button>
         </div>
         <TxStatus tx={confirm} />
@@ -137,63 +149,95 @@ export default function WithdrawalLimit({
     const value = percent
     const isLower = value !== undefined && current !== undefined && value < current
     const isHigher = value !== undefined && current !== undefined && value > current
-    const saveDisabled = !(isLower || isHigher) || request.busy || (isHigher && Boolean(isLocked))
+    const isChanged = isLower || isHigher
+    const saveDisabled = !isChanged || request.busy || (isHigher && Boolean(isLocked))
 
     actionPanel = (
-      <Panel className="space-y-3 p-5">
-        <div className="flex items-baseline justify-between">
-          <h3 className="text-sm font-semibold text-cloud">Adjust limit</h3>
-          <span className="text-sm font-semibold text-cloud">{value ?? '…'}%</span>
+      <Panel className="flex h-full flex-col gap-3 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-sm font-semibold text-cloud">Adjust withdrawal threshold</h2>
+          <span
+            className={`text-sm font-semibold tabular-nums ${isChanged ? 'tone-guard tone-ink' : 'text-sand/60'}`}
+            aria-live="polite"
+          >
+            {value ?? '…'}% {isChanged ? 'proposed' : 'current'}
+          </span>
         </div>
+        <p className="-mt-2 text-xs text-sand/60">Lower values flag smaller withdrawals.</p>
         {value !== undefined ? (
-          <>
+          <div className="space-y-2">
             <RangeSlider
               min={min}
               max={max}
               step={STEP}
               value={value}
               onChange={(v) => setDraft({ from: current, value: v })}
-              label="Withdrawal limit"
+              label="Large-withdrawal threshold"
             />
-            <div className="flex justify-between text-[11px] text-sand/50">
-              <span>{min}% · stricter</span>
-              <span>looser · {max}%</span>
+            <div className="flex justify-between text-[11px] text-sand/50 tabular-nums">
+              <span>{min}% · Stricter</span>
+              <span>{max}% · Less restrictive</span>
             </div>
-          </>
+          </div>
         ) : (
-          <p className="text-sm text-sand/60">Loading your limit…</p>
+          <p className="text-sm text-sand/60">Loading your threshold…</p>
         )}
-        <p className="text-xs leading-relaxed text-sand/60">
-          {isHigher
-            ? `Raising the limit takes ${delayText} to take effect, so no one can quietly loosen it. You can cancel during that time.`
-            : `Lowering the limit is stricter and takes effect right away. Raising it takes ${delayText}.`}
-        </p>
-        {isHigher && isLocked && <p className="text-xs text-lock">{lockText} The limit can't be raised until it ends.</p>}
-        <button
-          type="button"
-          onClick={() =>
-            value !== undefined &&
-            request.writeContract({ ...watcherContract, functionName: 'requestThresholdChange', args: [BigInt(value)] })
-          }
-          disabled={saveDisabled}
-          className={btnPrimary}
-        >
-          {isHigher ? `Request change to ${value}%` : isLower ? `Lower to ${value}%` : 'Adjust limit'}
-        </button>
+        {isHigher ? (
+          <Callout title={`Raising the threshold requires a ${delayText} delay.`}>
+            No one can quietly loosen it — you can cancel during that time.
+          </Callout>
+        ) : (
+          <Callout title="Lowering takes effect on confirmation.">
+            Raising the threshold requires a {delayText} delay.
+          </Callout>
+        )}
+        {isHigher && isLocked && (
+          <p className="text-xs text-lock">{lockText} The threshold can't be raised until it ends.</p>
+        )}
+        <div className="mt-auto flex justify-end">
+          <button
+            type="button"
+            onClick={() =>
+              value !== undefined &&
+              request.writeContract({ ...watcherContract, functionName: 'requestThresholdChange', args: [BigInt(value)] })
+            }
+            disabled={saveDisabled}
+            className={`${btnPrimary} w-full sm:w-auto`}
+          >
+            {isHigher
+              ? `Request ${value}% threshold`
+              : isLower
+                ? `Confirm ${value}% threshold`
+                : 'Move the slider to adjust'}
+          </button>
+        </div>
         <TxStatus tx={request} />
       </Panel>
     )
   }
 
   return (
-    <section className="grid gap-4 md:grid-cols-5">
+    <section className="grid gap-4 md:grid-cols-5" aria-label="Large-withdrawal threshold">
       <div className="md:col-span-2">{statusCard}</div>
       <div className="md:col-span-3">{actionPanel}</div>
     </section>
   )
 }
 
+// Inset note on Midnight — the "what happens next" for the current action.
+function Callout({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="flex gap-2.5 rounded-lg border border-stone bg-midnight/80 px-3 py-2.5">
+      <InfoIcon className="tone-guard tone-ink mt-px h-4 w-4 shrink-0" />
+      <div className="text-xs leading-relaxed">
+        <p className="font-medium text-cloud">{title}</p>
+        <p className="text-sand/60">{children}</p>
+      </div>
+    </div>
+  )
+}
+
 function TxStatus({ tx }: { tx: { status: string | null; failed: boolean } }) {
   if (!tx.status) return null
-  return <p className={`break-words text-xs ${tx.failed ? 'text-alert' : 'text-sand'}`}>{tx.status}</p>
+  return <p role="status" className={`break-words text-xs ${tx.failed ? 'text-alert' : 'text-sand/80'}`}>{tx.status}</p>
 }

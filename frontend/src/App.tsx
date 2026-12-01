@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { useAccount, useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi'
-import { zeroAddress } from 'viem'
+import { useAccount, useReadContract } from 'wagmi'
 import { WATCHER_ADDRESS, watcherContract } from './lib/contract'
 import { formatAmount, formatDuration, maskAddress, useCountdownSeconds } from './lib/format'
 import { TOKENS, type TokenSlug } from './lib/tokens'
@@ -14,9 +13,10 @@ import SecurityRules, { RulesSummary } from './SecurityRules'
 import { TokenLogo } from './TokenLogo'
 import { ConnectWalletCard, HeaderConnectButton } from './WalletConnect'
 import WithdrawalLimit from './WithdrawalLimit'
+import RecoveryTab from './RecoveryTab'
+import ContainmentTab from './ContainmentTab'
 import TokenTab from './TokenTab'
 import {
-  AlertIcon,
   ArcBackdrop,
   ChevronRightIcon,
   CoinsIcon,
@@ -25,407 +25,17 @@ import {
   InfoIcon,
   ShieldIcon,
   ClockIcon,
-  KeyIcon,
   LockIcon,
   PageHeading,
-  RangeSlider,
   Panel,
   ShieldCheckIcon,
   StatusCard,
   StatusPill,
-  UnlockIcon,
   btnPrimary,
-  btnSecondary,
-  inputClass,
   type Motif,
 } from './ui'
 
-/* ---------------------------------------------------------------------- */
-/* Containment Mode tab — emergencyLock flow                              */
-/* ---------------------------------------------------------------------- */
 
-const HOUR = 3600
-const DAY = 24 * HOUR
-const LOCK_PRESETS = [HOUR, 6 * HOUR, DAY, 3 * DAY, 7 * DAY, 30 * DAY]
-
-// Hourly up to a day, then 12-hour steps — fine control where it matters
-// without hundreds of near-identical stops out to 30 days.
-function buildLockSteps(min: number, max: number): number[] {
-  const steps = new Set<number>([min])
-  for (let s = HOUR; s <= DAY; s += HOUR) if (s >= min && s <= max) steps.add(s)
-  for (let s = DAY + 12 * HOUR; s <= max; s += 12 * HOUR) if (s >= min) steps.add(s)
-  steps.add(max)
-  return [...steps].sort((a, b) => a - b)
-}
-
-function ContainmentModeTab({
-  address,
-  isLocked,
-  remainingLockTime,
-  onConfirmed,
-}: {
-  address: `0x${string}`
-  isLocked: boolean | undefined
-  remainingLockTime: bigint | undefined
-  onConfirmed: () => void
-}) {
-  void address // not needed for reads/writes here (msg.sender is implicit), kept for symmetry with other tabs
-
-  // Live-ticking countdown, independent of the next getUserState refetch.
-  const lockCountdown = useCountdownSeconds(isLocked ? remainingLockTime : undefined)
-
-  const { data: minLockDurationData } = useReadContract({
-    ...watcherContract,
-    functionName: 'MIN_LOCK_DURATION',
-  })
-  const { data: maxLockDurationData } = useReadContract({
-    ...watcherContract,
-    functionName: 'MAX_LOCK_DURATION',
-  })
-  const minLockDuration = minLockDurationData as bigint | undefined
-  const maxLockDuration = maxLockDurationData as bigint | undefined
-
-  // The slider moves through LOCK_STEPS (hourly up to a day, then 12h
-  // steps), clipped to the contract's live bounds. Its value is an index.
-  const lockSteps = useMemo(
-    () =>
-      minLockDuration !== undefined && maxLockDuration !== undefined
-        ? buildLockSteps(Number(minLockDuration), Number(maxLockDuration))
-        : undefined,
-    [minLockDuration, maxLockDuration],
-  )
-  const [stepIndex, setStepIndex] = useState(0)
-  const durationSeconds = lockSteps?.[Math.min(stepIndex, lockSteps.length - 1)]
-
-  const { writeContract, data: hash, isPending: isWaitingForWallet, error: writeError } = useWriteContract()
-
-  const {
-    isLoading: isConfirming,
-    isSuccess: isConfirmed,
-    isError: isReceiptError,
-  } = useWaitForTransactionReceipt({ hash })
-
-  useEffect(() => {
-    if (isConfirmed) {
-      onConfirmed()
-      setStepIndex(0)
-    }
-  }, [isConfirmed, onConfirmed])
-
-  let status = ''
-  if (isWaitingForWallet) status = 'waiting for wallet confirmation'
-  else if (isConfirming) status = 'transaction pending'
-  else if (isConfirmed) status = 'confirmed'
-  else if (isReceiptError || writeError) status = 'failed'
-
-  const canSubmit = durationSeconds !== undefined && !isWaitingForWallet && !isConfirming
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    if (durationSeconds === undefined) return
-    writeContract({
-      ...watcherContract,
-      functionName: 'emergencyLock',
-      args: [BigInt(durationSeconds)],
-    })
-  }
-
-  // Anchor "now" via an effect rather than calling Date.now() during render
-  // (an impure call — render must stay a pure function of props/state).
-  const [lockAnchorNow, setLockAnchorNow] = useState<number | null>(null)
-  useEffect(() => {
-    setLockAnchorNow(remainingLockTime !== undefined ? Date.now() : null)
-  }, [remainingLockTime])
-
-  const unlockDate =
-    isLocked && remainingLockTime !== undefined && lockAnchorNow !== null
-      ? new Date(lockAnchorNow + Number(remainingLockTime) * 1000).toLocaleString()
-      : null
-
-  return (
-    <div className="max-w-2xl space-y-6">
-      <PageHeading
-        title="Containment"
-        subtitle="Freeze all withdrawals for a fixed duration if you suspect your wallet has been compromised."
-      />
-
-      {isLocked ? (
-        <StatusCard tone="lock" icon={<LockIcon />} label="Containment Mode" title="Active — vault contained">
-          <p>Unlocks at {unlockDate}</p>
-          <p className="text-sand/70">
-            Remaining:{' '}
-            <span className="font-mono">{lockCountdown !== undefined ? formatDuration(lockCountdown) : '…'}</span>
-          </p>
-        </StatusCard>
-      ) : (
-        <StatusCard tone="guard" icon={<UnlockIcon />} label="Containment Mode" title="Inactive">
-          <p>Withdrawals follow your normal protection rules.</p>
-        </StatusCard>
-      )}
-
-      <Panel className="p-5">
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-4">
-            <div className="flex items-baseline justify-between">
-              <span className="text-sm font-medium text-sand/80">Lock duration</span>
-              <span className="text-2xl font-semibold tracking-tight text-cloud">
-                {durationSeconds !== undefined ? formatDuration(durationSeconds) : '…'}
-              </span>
-            </div>
-
-            {lockSteps ? (
-              <>
-                <RangeSlider
-                  min={0}
-                  max={lockSteps.length - 1}
-                  step={1}
-                  value={Math.min(stepIndex, lockSteps.length - 1)}
-                  onChange={setStepIndex}
-                  tone="lock"
-                  label="Lock duration"
-                />
-                <div className="flex flex-wrap gap-2">
-                  {LOCK_PRESETS.filter((p) => lockSteps.includes(p)).map((p) => {
-                    const active = durationSeconds === p
-                    return (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => setStepIndex(lockSteps.indexOf(p))}
-                        aria-pressed={active}
-                        className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                          active
-                            ? 'border-lock/60 bg-lock/15 text-cloud'
-                            : 'border-stone text-sand/70 hover:border-sand/30 hover:text-cloud'
-                        }`}
-                      >
-                        {formatDuration(p)}
-                      </button>
-                    )
-                  })}
-                </div>
-              </>
-            ) : (
-              <p className="text-sm text-sand/60">Loading duration limits…</p>
-            )}
-          </div>
-
-          <p className="status-card tone-warn px-3 py-2 text-xs text-sand">
-            Activating Containment Mode auto-cancels any pending Security Queue withdrawal and refunds it to your
-            vault balance.
-          </p>
-
-          <button
-            type="submit"
-            disabled={!canSubmit}
-            className="rounded-lg bg-lock px-4 py-2 text-sm font-semibold text-cloud transition-colors hover:bg-lock/90 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            Activate Containment Mode
-          </button>
-
-          {status && <p className="text-sm text-sand">status: {status}</p>}
-          {hash && <p className="break-all font-mono text-xs text-sand/60">tx hash: {hash}</p>}
-          {writeError && <p className="text-xs text-alert">error: {writeError.message}</p>}
-        </form>
-      </Panel>
-    </div>
-  )
-}
-
-/* ---------------------------------------------------------------------- */
-/* Trusted Recovery Address tab                                           */
-/* ---------------------------------------------------------------------- */
-
-function RecoveryTab({
-  address,
-  isLocked,
-  remainingLockTime,
-  onViewContainment,
-}: {
-  address: `0x${string}`
-  isLocked: boolean | undefined
-  remainingLockTime: bigint | undefined
-  onViewContainment: () => void
-}) {
-  // Independent from Overview's own lockCountdown instance — this tab has no
-  // other countdown to share it with, so a fresh one here is fine (matches
-  // the same pattern ContainmentModeTab itself already uses).
-  const lockCountdown = useCountdownSeconds(isLocked ? remainingLockTime : undefined)
-
-  // The single `safeAddress(user)` getter is gone — the contract now has two
-  // slots (0 = primary, 1 = backup). This tab still only manages the primary
-  // slot, preserving the previous single-address behavior.
-  // TODO(safe-slots): show/manage the backup slot (getSafeAddresses()[1]).
-  const { data: safeAddressesData, refetch: refetchSafeAddress } = useReadContract({
-    ...watcherContract,
-    functionName: 'getSafeAddresses',
-    args: [address],
-  })
-  const { data: pendingChangeData, refetch: refetchPendingChange } = useReadContract({
-    ...watcherContract,
-    functionName: 'getPendingSafeChange',
-    args: [address],
-  })
-
-  const currentSafe = (safeAddressesData as readonly [`0x${string}`, `0x${string}`] | undefined)?.[0]
-  // getPendingSafeChange now returns (newSafe, slot, remainingTime).
-  // TODO(safe-slots): surface which slot (pending?.[1]) the change targets.
-  const pending = pendingChangeData as readonly [`0x${string}`, number, bigint] | undefined
-  const pendingSafe = pending?.[0]
-  const pendingRemaining = pending?.[2]
-
-  const hasPendingChange = pendingSafe !== undefined && pendingSafe !== zeroAddress
-  const hasSafeSet = currentSafe !== undefined && currentSafe !== zeroAddress
-
-  const countdown = useCountdownSeconds(hasPendingChange ? pendingRemaining : undefined)
-
-  const [inputAddress, setInputAddress] = useState('')
-
-  const { writeContract, data: hash, isPending: isWaitingForWallet, error: writeError } = useWriteContract()
-
-  const {
-    isLoading: isConfirming,
-    isSuccess: isConfirmed,
-    isError: isReceiptError,
-  } = useWaitForTransactionReceipt({ hash })
-
-  useEffect(() => {
-    if (isConfirmed) {
-      refetchSafeAddress()
-      refetchPendingChange()
-      setInputAddress('')
-    }
-  }, [isConfirmed, refetchSafeAddress, refetchPendingChange])
-
-  let status = ''
-  if (isWaitingForWallet) status = 'waiting for wallet confirmation'
-  else if (isConfirming) status = 'transaction pending'
-  else if (isConfirmed) status = 'confirmed'
-  else if (isReceiptError || writeError) status = 'failed'
-
-  const isValidAddress = /^0x[a-fA-F0-9]{40}$/.test(inputAddress)
-  const isBusy = isWaitingForWallet || isConfirming
-
-  const handleSet = (e: React.FormEvent) => {
-    e.preventDefault()
-    writeContract({ ...watcherContract, functionName: 'setSafeAddress', args: [inputAddress] })
-  }
-
-  const handleRequestChange = (e: React.FormEvent) => {
-    e.preventDefault()
-    // Signature is now requestSafeAddressChange(uint8 slot, address newSafe).
-    // Slot 0 (primary) keeps the old "replace my recovery address" behavior.
-    // TODO(safe-slots): let the user pick slot 0 or 1.
-    writeContract({ ...watcherContract, functionName: 'requestSafeAddressChange', args: [0, inputAddress] })
-  }
-
-  const handleConfirm = () => {
-    writeContract({ ...watcherContract, functionName: 'confirmSafeAddressChange', args: [] })
-  }
-
-  const handleCancel = () => {
-    writeContract({ ...watcherContract, functionName: 'cancelSafeAddressChange', args: [] })
-  }
-
-  const statusBlock = (
-    <>
-      {status && <p className="text-sm text-sand">status: {status}</p>}
-      {hash && <p className="break-all font-mono text-xs text-sand/60">tx hash: {hash}</p>}
-      {writeError && <p className="text-xs text-alert">error: {writeError.message}</p>}
-    </>
-  )
-
-  const addressInput = (
-    <input
-      type="text"
-      value={inputAddress}
-      onChange={(e) => setInputAddress(e.target.value)}
-      placeholder="0x..."
-      className={`${inputClass} font-mono`}
-    />
-  )
-
-  return (
-    <div className="max-w-2xl space-y-6">
-      <PageHeading
-        title="Recovery"
-        subtitle="A trusted backup address that can help recover your account. Changing it after the first time takes a 24-hour delay."
-      />
-
-      {isLocked && <ContainmentLockBanner lockCountdown={lockCountdown} onViewContainment={onViewContainment} />}
-
-      {hasPendingChange ? (
-        <>
-          <StatusCard tone="warn" icon={<ClockIcon />} label="Trusted recovery address" title="Change pending">
-            <p>
-              New address:{' '}
-              <span className="font-mono text-cloud" title={pendingSafe}>
-                {maskAddress(pendingSafe)}
-              </span>
-            </p>
-            <p>
-              Unlocks in <span className="font-mono">{countdown !== undefined ? formatDuration(countdown) : '…'}</span>
-            </p>
-          </StatusCard>
-          <Panel className="space-y-3 p-5">
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={handleConfirm}
-                disabled={countdown === undefined || countdown > 0 || isBusy}
-                className={btnPrimary}
-              >
-                Confirm Change
-              </button>
-              <button type="button" onClick={handleCancel} disabled={isBusy} className={btnSecondary}>
-                Cancel Change
-              </button>
-            </div>
-            {countdown !== undefined && countdown > 0 && (
-              <p className="text-xs text-sand/60">Confirm Change unlocks once the 24h delay finishes.</p>
-            )}
-            {statusBlock}
-          </Panel>
-        </>
-      ) : hasSafeSet ? (
-        <>
-          <StatusCard tone="recovery" icon={<KeyIcon />} label="Trusted recovery address" title="Recovery address set">
-            <p className="font-mono text-cloud" title={currentSafe}>
-              {maskAddress(currentSafe)}
-            </p>
-          </StatusCard>
-          <Panel className="space-y-3 p-5">
-            <h3 className="text-sm font-semibold text-cloud">Change recovery address</h3>
-            <form onSubmit={handleRequestChange} className="flex flex-wrap gap-2">
-              {addressInput}
-              <button type="submit" disabled={!isValidAddress || isBusy} className={btnPrimary}>
-                Request Change
-              </button>
-            </form>
-            <p className="text-xs text-sand/60">Changes take effect 24 hours after being requested.</p>
-            {statusBlock}
-          </Panel>
-        </>
-      ) : (
-        <>
-          <StatusCard tone="warn" icon={<AlertIcon />} label="Trusted recovery address" title="Not set">
-            <p>Add a backup address you control so your funds have somewhere safe to go.</p>
-          </StatusCard>
-          <Panel className="space-y-3 p-5">
-            <h3 className="text-sm font-semibold text-cloud">Set recovery address</h3>
-            <form onSubmit={handleSet} className="flex flex-wrap gap-2">
-              {addressInput}
-              <button type="submit" disabled={!isValidAddress || isBusy} className={btnPrimary}>
-                Set Trusted Recovery Address
-              </button>
-            </form>
-            {statusBlock}
-          </Panel>
-        </>
-      )}
-    </div>
-  )
-}
 
 /* ---------------------------------------------------------------------- */
 /* Shared status helpers for the multi-asset views.                       */
@@ -657,7 +267,7 @@ function SecurityPage({
 
   return (
     <div className="space-y-6">
-      <PageHeading title="Security" subtitle="How Watcher is guarding your vault." />
+      <PageHeading title="Security" subtitle="Configure how individual withdrawals are evaluated." />
       {isLocked && <ContainmentLockBanner lockCountdown={lockCountdown} onViewContainment={onViewContainment} />}
 
       <WithdrawalLimit isLocked={isLocked} lockCountdown={lockCountdown} />
@@ -1109,8 +719,7 @@ function DashboardApp() {
                 <Route
                   path="containment"
                   element={
-                    <ContainmentModeTab
-                      address={address}
+                    <ContainmentTab
                       isLocked={isLocked}
                       remainingLockTime={remainingLockTime}
                       onConfirmed={refetchAfterLock}

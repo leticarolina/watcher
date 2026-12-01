@@ -15,8 +15,8 @@
   --color-cloud: #f4efea; /* primary text */
   --color-sand: #e6ddd5; /* muted text */
 
-  /* Landing-page only: lighter teal for accent *text* on Midnight, where
-     Guard (#0f766e) is too dark to read as text. Not a status color. */
+  /* Lighter teal for accent *text* on Midnight/Slate, where Guard (#0f766e)
+     is too dark to read as text (landing page, Security page). */
   --color-teal-light: #2dd4bf;
 
   --font-inter: "Inter", ui-sans-serif, system-ui, sans-serif;
@@ -39,20 +39,27 @@ body {
    See src/ui.tsx for the React wrappers.
    --------------------------------------------------------------------------- */
 @layer components {
+  /* --tone-ink: the hue as *text*. Guard is too dark to read on Slate, so
+     it swaps to teal-light; the other hues read as-is. */
   .tone-guard {
     --tone: var(--color-guard);
+    --tone-ink: var(--color-teal-light);
   }
   .tone-warn {
     --tone: var(--color-warn);
+    --tone-ink: var(--color-warn);
   }
   .tone-lock {
     --tone: var(--color-lock);
+    --tone-ink: var(--color-lock);
   }
   .tone-alert {
     --tone: var(--color-alert);
+    --tone-ink: var(--color-alert);
   }
   .tone-recovery {
     --tone: var(--color-recovery);
+    --tone-ink: var(--color-recovery);
   }
 
   .status-card {
@@ -69,6 +76,31 @@ body {
 
   .tone-text {
     color: var(--tone);
+  }
+
+  /* Hero status card (Security page): flat hue tint, fully outlined in the
+     hue instead of the left accent bar. */
+  .status-hero {
+    position: relative;
+    overflow: hidden;
+    border-radius: 1rem;
+    border: 1px solid color-mix(in srgb, var(--tone) 55%, var(--color-stone));
+    background-color: color-mix(in srgb, var(--tone) 12%, var(--color-slate));
+  }
+
+  .tone-ink {
+    color: var(--tone-ink);
+  }
+
+  /* Rounded icon tile tinted with the current hue. */
+  .icon-tile {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 0.75rem;
+    background-color: color-mix(in srgb, var(--tone) 24%, var(--color-slate));
+    color: var(--tone-ink);
   }
 }
 

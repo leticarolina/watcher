@@ -1,27 +1,55 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
+import { useReadContract } from 'wagmi'
+import { watcherContract } from './lib/contract'
+import { formatDuration } from './lib/format'
 import { useWithdrawalLimit } from './lib/useWithdrawalLimit'
-import { CheckIcon, ChevronIcon, Panel, ShieldCheckIcon, StatusPill } from './ui'
+import { ActivityIcon, ChevronIcon, Panel, ProbeIcon, ShieldCheckIcon } from './ui'
 
-// Descriptive rule cards. Rules 2 and 3 are fixed in the contract; rule 1's
-// limit is per-user (getThresholdState), so it's read live and the copy
-// follows any change made in the Withdrawal limit section.
-function securityRules(limit: number | undefined): { title: string; threshold: string; description: string }[] {
-  const pct = limit !== undefined ? `${limit}%` : '…'
+// Probe threshold (Rule 2). The contract compares against 5% inline and
+// exposes no getter for it, so it's mirrored here — keep in sync with
+// Watcher.sol (_recordProbe / RULE 2).
+const PROBE_PERCENT = 5
+
+// Rule parameters, read live: rule 1's limit is per-user (getThresholdState),
+// the rolling-window cap/duration are contract constants.
+function useRuleParams() {
+  const limit = useWithdrawalLimit().current
+  const { data: cumPercent } = useReadContract({ ...watcherContract, functionName: 'MAX_CUMULATIVE_WITHDRAW_PERCENT' })
+  const { data: cumWindow } = useReadContract({
+    ...watcherContract,
+    functionName: 'CUMULATIVE_WITHDRAW_WINDOW_DURATION',
+  })
+  const pct = (v: unknown) => (v !== undefined ? `${Number(v as bigint)}%` : '…')
+  const dur = (v: unknown) => (v !== undefined ? formatDuration(Number(v as bigint)) : '…')
+  return {
+    limit: limit !== undefined ? `${limit}%` : '…',
+    probe: `${PROBE_PERCENT}%`,
+    cumPercent: pct(cumPercent),
+    cumWindow: dur(cumWindow),
+  }
+}
+
+type Rule = { title: string; threshold: string; description: string; icon: ReactNode }
+
+function securityRules(p: ReturnType<typeof useRuleParams>): Rule[] {
   return [
     {
-      title: 'Large Withdrawal Guard',
-      threshold: `Over ${pct} of balance`,
-      description: `Withdrawals over ${pct} of your balance are queued for a timelock instead of executing instantly.`,
+      title: 'Large withdrawal',
+      threshold: p.limit,
+      description: 'Flags a withdrawal exceeding the currently active threshold.',
+      icon: <ShieldCheckIcon className="h-5 w-5" />,
     },
     {
-      title: 'Probe Detection',
-      threshold: 'Under 5%, then any withdrawal',
-      description: 'A withdrawal under 5% of your balance, followed by any withdrawal, is flagged as a possible probe.',
+      title: 'Probe detection',
+      threshold: p.probe,
+      description: `Flags the next withdrawal after a withdrawal below ${p.probe}.`,
+      icon: <ProbeIcon className="h-5 w-5" />,
     },
     {
-      title: 'Rolling Window Guard',
-      threshold: 'Over 30% within 72h',
-      description: 'Cumulative withdrawals over 30% of your balance within a rolling 72-hour window are queued.',
+      title: 'Rolling window',
+      threshold: `${p.cumPercent} / ${p.cumWindow}`,
+      description: `Flags cumulative withdrawals above ${p.cumPercent} within the configured window.`,
+      icon: <ActivityIcon className="h-5 w-5" />,
     },
   ]
 }
@@ -31,7 +59,7 @@ function securityRules(limit: number | undefined): { title: string; threshold: s
 // user's funds without hiding the security model.
 export function RulesSummary() {
   const [open, setOpen] = useState(false)
-  const rules = securityRules(useWithdrawalLimit().current)
+  const rules = securityRules(useRuleParams())
   return (
     <Panel className="overflow-hidden">
       <button
@@ -68,27 +96,35 @@ export function RulesSummary() {
   )
 }
 
-// Detailed list for the Security page.
+// Detailed cards for the Security page.
 function SecurityRules() {
-  const rules = securityRules(useWithdrawalLimit().current)
+  const rules = securityRules(useRuleParams())
   return (
-    <section>
-      <h2 className="text-sm font-semibold text-cloud">Protection rules</h2>
-      <p className="mb-3 text-xs text-sand/60">Applied to each token independently, on every withdrawal.</p>
-      <div className="grid gap-3 md:grid-cols-3">
+    <section aria-labelledby="protection-rules-heading">
+      <h2 id="protection-rules-heading" className="text-sm font-semibold text-cloud">
+        Protection rules
+      </h2>
+      <p className="text-xs text-sand/60">Evaluated independently for each token.</p>
+      <ul className="mt-3 grid gap-3 md:grid-cols-3">
         {rules.map((rule) => (
-          <Panel key={rule.title} className="p-5">
-            <div className="flex items-start justify-between gap-3">
-              <p className="text-sm font-semibold text-cloud">{rule.title}</p>
-              <StatusPill tone="guard" icon={<CheckIcon />}>
-                Active
-              </StatusPill>
-            </div>
-            <p className="mt-0.5 text-xs font-medium text-sand/80">{rule.threshold}</p>
-            <p className="mt-2 text-xs leading-relaxed text-sand/60">{rule.description}</p>
-          </Panel>
+          <li key={rule.title}>
+            <Panel className="tone-guard h-full px-4 pt-4 pb-7 transition-colors hover:border-sand/20">
+              <div className="flex items-center gap-3">
+                <span className="icon-tile h-9 w-9 bg-[color-mix(in_srgb,var(--color-guard)_18%,var(--color-midnight))] [&>svg]:h-[18px] [&>svg]:w-[18px]">
+                  {rule.icon}
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-base leading-tight font-semibold text-cloud">{rule.title}</h3>
+                  <p className="tone-ink mt-1 text-xs font-medium tabular-nums">
+                    {rule.threshold}
+                  </p>
+                </div>
+              </div>
+              <p className="mt-5 max-w-[14rem] text-[13px] leading-snug text-sand/70">{rule.description}</p>
+            </Panel>
+          </li>
         ))}
-      </div>
+      </ul>
     </section>
   )
 }
